@@ -185,7 +185,10 @@ from vllm.v1.worker.gpu.spec_decode.tree.adaptive_width import (
     default_profile_request_counts,
 )
 from vllm.v1.worker.gpu.spec_decode.tree.budget import BudgetPolicy
-from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
+from vllm.v1.worker.gpu.spec_decode.tree.compaction import (
+    TreeKVCompaction,
+    tree_kv_segments,
+)
 from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
 from vllm.v1.worker.gpu.spec_decode.tree.indexed import tree_accept_depth_cap
 from vllm.v1.worker.gpu.spec_decode.tree.mixers import TreeRecurrentLayers
@@ -3274,14 +3277,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self,
     ) -> tuple[dict[str, tuple[int, ...]], tuple[int, ...], int]:
         """What the tree KV compactor needs beyond the cache views: layers'
-        slot layouts that are not one contiguous run (their
-        ``tree_kv_segments``), the compression ratios whose in-tree entries
-        trees keep in scratch, and the node budget the scratch is based on."""
+        slot layouts that are not one contiguous run (derived from the KV
+        cache dtype, not the model), the compression ratios whose in-tree
+        entries trees keep in scratch, and the node budget the scratch is
+        based on."""
         layer_segments: dict[str, tuple[int, ...]] = {}
         forward_context = self.compilation_config.static_forward_context
         for name, layer in forward_context.items():
-            segments = getattr(layer, "tree_kv_segments", None)
-            if segments is not None and (runs := segments()) is not None:
+            dtype = getattr(layer, "kv_cache_dtype", None) or getattr(
+                getattr(layer, "cache_config", None), "cache_dtype", None
+            )
+            if dtype is None:
+                continue
+            runs = tree_kv_segments(
+                dtype,
+                head_dim=getattr(layer, "head_dim", 0),
+                packed_bytes_per_token=getattr(layer, "packed_bytes_per_token", 0),
+            )
+            if runs is not None:
                 layer_segments[name] = runs
         spec = self.speculative_config
         if spec is None or not spec.use_tree():

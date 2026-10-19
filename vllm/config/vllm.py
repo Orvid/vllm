@@ -3049,8 +3049,8 @@ class VllmConfig:
                 unsupported.append(f"speculative method '{speculative_config.method}'")
 
             # V2 EagleSpeculator does not support parallel_drafting (for P-Eagle).
-            # DFlash and DSpark use parallel drafting natively in V2 via
-            # their own speculators.
+            # DFlash and DSpark use parallel drafting natively in V2 via their
+            # own speculators.
             if (
                 speculative_config.parallel_drafting
                 and speculative_config.method not in ("dflash", "dspark")
@@ -3088,8 +3088,7 @@ class VllmConfig:
         ):
             unsupported.append("pipeline parallelism with async scheduling")
 
-        # DSpark and tree verification are implemented only by the V2 GPU model
-        # runner.
+        # DSpark is implemented only by the V2 GPU model runner.
         if self.speculative_config:
             if self.speculative_config.method == "dspark":
                 unsupported.append("dspark speculative decoding")
@@ -3134,11 +3133,14 @@ class VllmConfig:
                 "'none' and 'align', not 'all'."
             )
 
-        # Fail closed on targets whose mask the FA4 commit kernel would drop
-        # before the tree mask: the kernel dispatches ``mask_mod = rswa_mask_mod
-        # _fn or mm_mask_mod or tree_mask_mod``, so an R-SWA or mm-prefix
-        # (prefix-LM) target would silently run the verify WITHOUT the tree
-        # mask while causal is already False (tree siblings attend each other).
+        # Fail closed on targets whose mask the FlashAttention tree path
+        # cannot compose with the tree mask: the FA4 commit kernel dispatches
+        # ``mask_mod = rswa_mask_mod_fn or mm_mask_mod or tree_mask_mod`` and
+        # the FA2/3 split has no window/R-SWA handling, so an R-SWA or
+        # mm-prefix (prefix-LM) target would silently run the verify WITHOUT
+        # the tree mask while causal is already False (tree siblings attend
+        # each other). Triton and Flex verify windowed trees by position; the
+        # MLA index-list backends carry their own window handling.
         model_config = self.model_config
         if (
             model_config is not None

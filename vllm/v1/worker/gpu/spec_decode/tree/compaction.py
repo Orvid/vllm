@@ -413,6 +413,33 @@ def _layer_spec(group_spec: Any, name: str) -> Any:
     return specs[name] if specs else group_spec
 
 
+def tree_kv_segments(
+    kv_cache_dtype: str,
+    *,
+    head_dim: int,
+    packed_bytes_per_token: int,
+) -> tuple[int, ...] | None:
+    """Byte runs a cache block stores for all its entries in turn (tree KV
+    compaction), keyed by the KV cache dtype:
+
+    - ``fp8_ds_mla`` (UE8M0 paged) keeps every entry's NoPE+RoPE bytes, then
+      its 8 B of scales;
+    - per-token-type quantized caches (``fp8``/``nvfp4``) keep every entry's
+      quantized values, then its scale bytes (``head_dim`` already carries the
+      fp8 scale padding);
+    - everything else is one contiguous run (``None``).
+
+    ``nvfp4_ds_mla`` is not supported for tree verification.
+    """
+    if kv_cache_dtype == "nvfp4_ds_mla":
+        raise NotImplementedError("tree verification with nvfp4_ds_mla")
+    if kv_cache_dtype in ("fp8", "fp8_e4m3fn", "nvfp4"):
+        return (head_dim - 4, 4) if head_dim > 0 else None
+    if kv_cache_dtype == "fp8_ds_mla":
+        return (packed_bytes_per_token - 8, 8) if packed_bytes_per_token > 0 else None
+    return None
+
+
 def _slot_ratio(spec: Any, scratch_ratios: Sequence[int]) -> int:
     """Positions per relocated slot of a layer: 1 for per-token KV, a
     compression ratio whose in-tree entries a tree keeps in scratch (the

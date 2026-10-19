@@ -14,6 +14,8 @@ Rows are batch rows; request ``n`` owns rows
 their children within it.
 """
 
+import os
+
 import torch
 
 from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
@@ -310,8 +312,12 @@ def tree_gated_delta_rule(
 
 
 # The chunk kernel holds [BT, BT] fp32 tiles; past 64 rows they no longer fit
-# in shared memory on 99 KB parts (SM12x).
-TREE_CHUNK_MAX_ROWS = 64
+# in shared memory on 99 KB parts (SM12x). The bound is a tuning constant for
+# the kernel's multi-tile SMEM footprint (not derivable from a simple SMEM
+# formula), so it follows vLLM's tuning-knob convention: override per device
+# with VLLM_TREE_CHUNK_MAX_ROWS (a constexpr - changing it re-JITs the
+# kernel).
+TREE_CHUNK_MAX_ROWS = int(os.environ.get("VLLM_TREE_CHUNK_MAX_ROWS", "64"))
 
 
 @triton.jit
