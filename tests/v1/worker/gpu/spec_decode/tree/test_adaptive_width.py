@@ -166,6 +166,7 @@ def _trim(width: int, sched: SchedulerOutput, structured: bool = False):
     sched.has_structured_output_requests = structured
     runner = types.SimpleNamespace(
         _tree_width_ctl=types.SimpleNamespace(select=lambda slots, timed: width),
+        _tree_step_pure=False,
         req_states=types.SimpleNamespace(req_id_to_index={"a": 0, "b": 1, "c": 2}),
     )
     runner._select_tree_width = types.MethodType(
