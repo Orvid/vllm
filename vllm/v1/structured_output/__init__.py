@@ -503,42 +503,86 @@ class StructuredOutputManager:
                     else None
                 )
                 if tree is not None:
-                    # tree: mask each verify row against the grammar
-                    # advanced through that node's ACCEPTED CHAIN. Row 0 is the
-                    # anchor (the current grammar); row ``1 + a`` is node
-                    # ``a``'s target row, drawn after the accepted chain of its
-                    # ancestors plus itself (not the arena-order siblings).
+                    # tree: mask each verify row at the grammar state advanced
+                    # through that node's ACCEPTED CHAIN (ancestors plus
+                    # itself), computed by one DFS over the tree: advance the
+                    # FSM on entry, rollback on exit, so shared prefixes
+                    # advance once — O(nodes) transitions per step, not a
+                    # per-node root revalidation. Row 0 is the anchor (the
+                    # current grammar); row ``1 + a`` is node ``a``'s target
+                    # row, drawn after its accepted chain. A node whose chain
+                    # is not grammar-valid is masked at the last valid
+                    # ancestor's state, never a permissive row, so the
+                    # acceptance walk cannot take an invalid continuation; and
+                    # a reasoning end inside a tree path is handled like a
+                    # reasoning end mid-draft (per-node bounds below). The
+                    # anchor state is exact, keeping the steering consistent
+                    # with the post-verification ``accept_tokens`` gate.
                     chains = _tree_node_chains(tree)
-                    constrained = constraint_start == 0
-                    masked_ids = (
-                        self._masked_reasoning_ends(request) if constrained else ()
+                    children: dict[int, list[int]] = {}
+                    for a, p in enumerate(tree.parents[: len(chains)]):
+                        children.setdefault(p, []).append(a)
+                    roots = children.pop(-1, [])
+                    # Per-node (grammar_start, constraint_start) over the
+                    # node's chain, mirroring the chain path: rows of chains
+                    # that have not reached their reasoning end get the
+                    # implicit-end masks only, and the anchor state stays
+                    # exact for the current position.
+                    node_bounds = [
+                        self._get_constraint_bounds(request, chain)
+                        for chain in chains
+                    ]
+                    masked_ids = self._masked_reasoning_ends(request)
+                    self._fill_bitmasks(
+                        (
+                            (
+                                grammar,
+                                cumulative_index,
+                                constraint_start == 0,
+                                () if constraint_start == 0 else masked_ids,
+                            ),
+                        )
                     )
-                    for i in range(len(req_tokens) + 1):
-                        if i == 0:
-                            self._fill_bitmasks(
-                                ((grammar, cumulative_index, constrained, masked_ids),)
-                            )
-                        else:
-                            a = i - 1
-                            path = chains[a] if a < len(chains) else []
-                            apply = False
-                            if constrained and path:
-                                # Mask the row at the grammar state advanced
-                                # through the node's accepted chain. Only the
-                                # grammar-valid prefix can ever be accepted
-                                # (its row is the only reachable one), so
-                                # advance just that prefix — never logging the
-                                # rejection of a sibling's invalid proposal.
-                                valid = grammar.validate_tokens(path)
-                                if valid:
-                                    grammar.accept_tokens(req_id, valid)
-                                    apply = True
-                            self._fill_bitmasks(
-                                ((grammar, cumulative_index, apply, masked_ids),)
-                            )
-                            if apply:
-                                grammar.rollback(len(valid))
-                        cumulative_index += 1
+                    advanced_flags: dict[int, bool] = {}
+
+                    def fill_node(
+                        a: int,
+                        apply: bool,
+                        row_base=cumulative_index,
+                        masked=masked_ids,
+                        g=grammar,
+                    ) -> None:
+                        self._fill_bitmasks(
+                            ((g, row_base + 1 + a, apply, masked),)
+                        )
+
+                    pending: list[tuple[int, str]] = [
+                        (a, "enter") for a in reversed(roots)
+                    ]
+                    while pending:
+                        a, phase = pending.pop()
+                        if phase == "exit":
+                            gs, _ = node_bounds[a]
+                            if (
+                                gs <= len(chains[a]) - 1
+                                and advanced_flags.pop(a, False)
+                            ):
+                                grammar.rollback(1)
+                            continue
+                        path = chains[a]
+                        gs, cs = node_bounds[a]
+                        advanced = False
+                        if gs <= len(path) - 1:
+                            advanced = grammar.accept_tokens(req_id, [path[-1]])
+                        advanced_flags[a] = advanced
+                        fill_node(a, cs <= len(path))
+                        pending.append((a, "exit"))
+                        pending.extend(
+                            (c, "enter") for c in reversed(children.get(a, ()))
+                        )
+                    for a in range(len(chains), len(req_tokens)):
+                        fill_node(a, False)
+                    cumulative_index += 1 + len(req_tokens)
                     continue
 
                 # Rows before constraint_start are still reasoning.

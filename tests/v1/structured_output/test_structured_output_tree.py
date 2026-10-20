@@ -152,9 +152,15 @@ def _reference_rows(manager, request, tree: _Tree) -> list[torch.Tensor]:
 
     rows.append(fill(True))
     for path in chains:
-        grammar.accept_tokens(request.request_id, path)
+        advanced = 0
+        for t in path:
+            if grammar.is_terminated() or not grammar.accept_tokens(
+                request.request_id, [t]
+            ):
+                break
+            advanced += 1
         rows.append(fill(True))
-        grammar.rollback(len(path))
+        grammar.rollback(advanced)
     return rows
 
 
@@ -278,6 +284,50 @@ def test_tree_grammar_bitmask_uses_accepted_chain(tokenizer, letters):
     grammar.rollback(accepted)
     assert not (torch.from_numpy(bitmask[3]) == arena_adv[0]).all(), (
         "node2's row must differ from the arena-order (digits-only) advance"
+    )
+
+
+def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(
+    tokenizer, letters
+):
+    """A node whose chain is not grammar-valid gets its row masked at the last
+    valid ancestor's state, never a permissive row, so the acceptance walk
+    cannot take an invalid continuation.
+
+    In ``[a-z]*[0-9]+``, ``["1"]`` is valid (recording a digit makes the state
+    digits-only); ``["1", "c"]`` is not. Node1's row must equal the digits-only
+    mask (the state after its valid ancestor), not the all-ones permissive row
+    the old steering produced for invalid paths.
+    """
+    one, c = letters["1"], letters["c"]
+    tree = _Tree(token_ids=(one, c), parents=(-1, 0), depths=(1, 2))
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model=TOKENIZER),
+        device_config=DeviceConfig(device="cpu"),
+        structured_outputs_config=StructuredOutputsConfig(backend="xgrammar"),
+        speculative_config=SpeculativeConfig(model="[ngram]", num_speculative_tokens=8),
+    )
+    manager = StructuredOutputManager(vllm_config)
+    request = _init_request(manager, tokenizer, "tree-invalid")
+    stashed = _stashed(tree)
+    refs = _reference_rows(manager, request, tree)
+    bitmask = manager.grammar_bitmask(
+        requests={request.request_id: request},
+        structured_output_request_ids=[request.request_id],
+        scheduled_spec_decode_tokens={request.request_id: list(stashed.token_ids)},
+        scheduled_spec_tree_draft={request.request_id: stashed},
+    )
+    assert bitmask is not None
+    assert bitmask.shape[0] == 3
+    for row in range(3):
+        assert (torch.from_numpy(bitmask[row]) == refs[row][0]).all(), (
+            f"verify row {row}: bitmask does not match the accepted-chain grammar state"
+        )
+    # The discrimination: node1's row is the digits-only ancestor state, not a
+    # permissive row (a permissive row is all ones, allowing letters again).
+    assert not (bitmask[2] == -1).all(), (
+        "an invalid chain must be masked at the last valid ancestor's state, "
+        "never permissively"
     )
 
 
