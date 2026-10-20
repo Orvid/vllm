@@ -26,10 +26,9 @@ class RequestState:
         self.vocab_size = vocab_size
         self.device = device
         # The per-request draft-carry width. For tree verification this is the
-        # tree width
-        # (``num_draft_rows_per_req = tree_decode_width - 1``), which can exceed
-        # the drafter block depth ``num_speculative_steps``; every other method
-        # carries ``num_speculative_steps`` drafts.
+        # tree width (``num_draft_rows_per_req = tree_decode_width - 1``),
+        # which can exceed the drafter block depth ``num_speculative_steps``;
+        # every other method carries ``num_speculative_steps`` drafts.
         self.num_draft_tokens = (
             num_draft_tokens if num_draft_tokens is not None else num_speculative_steps
         )

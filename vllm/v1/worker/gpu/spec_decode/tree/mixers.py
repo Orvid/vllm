@@ -13,11 +13,11 @@ part through two hooks:
   part of each request's sequence.
 
 Softmax attention needs no layer code: the runner applies the tree mask and
-relocates the accepted KV (``TreeKVCompaction``). Recurrent layers (GDN,
-Mamba2, short conv, ...) implement :class:`TreeRecurrentLayer`: they stash
-their per-row inputs during verify and replay the committed rows through their
-own chain kernels from the request's state slot, so the commit reuses each
-family's existing state-update path.
+relocates the accepted KV (``TreeKVCompaction``). The GDN mixer family
+implements :class:`TreeRecurrentLayer`: its layers stash their per-row inputs
+during verify and replay the committed rows through their own chain kernels
+from the request's state slot, so the commit reuses the family's existing
+state-update path.
 """
 
 from collections.abc import Sequence

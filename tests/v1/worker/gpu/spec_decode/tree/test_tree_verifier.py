@@ -610,6 +610,7 @@ def test_model_runner_df2t_tree_verify_output_contract():
             sampling_states=ss,
             req_states=SimpleNamespace(prefill_len=prefill_len),
             compute_nans=False,
+            needs_logits_processing=np.ones(num_reqs, dtype=bool),
             apply_sampling_params=apply_sampling_params,
         ),
         device=device,
@@ -748,6 +749,7 @@ def test_model_runner_df2t_tree_verify_mixed_batch():
             sampling_states=ss,
             req_states=SimpleNamespace(prefill_len=prefill_len),
             compute_nans=False,
+            needs_logits_processing=np.ones(num_reqs, dtype=bool),
             apply_sampling_params=apply_sampling_params,
         ),
         device=device,
@@ -1046,6 +1048,9 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
     fake_self = SimpleNamespace(
         max_num_reqs=num_reqs,
         _tree_compaction_storage=None,
+        speculative_config=SimpleNamespace(
+            tree_nodes_max=accepted_arenas.shape[1] - 1, max_tree_depth=16
+        ),
         tree_verifier=SimpleNamespace(
             num_sampled=num_sampled, accepted_arenas=accepted_arenas
         ),
@@ -1125,6 +1130,10 @@ def test_model_runner_df2t_compaction_wiring_noop_cases():
         fake_self = SimpleNamespace(
             max_num_reqs=num_reqs,
             _tree_compaction_storage=None,
+            speculative_config=SimpleNamespace(
+                tree_nodes_max=verifier.accepted_arenas.shape[1] - 1,
+                max_tree_depth=16,
+            ),
             tree_verifier=verifier,
             _kv_cache_views_by_name={"layer.0": view},
             kv_cache_config=SimpleNamespace(

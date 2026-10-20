@@ -27,6 +27,8 @@ from vllm.triton_utils import tl, triton
 
 # Keys a row mask covers: a tree holds at most 64 nodes.
 TREE_MASK_SPAN = 64
+# Triton kernels may only read globals instantiated as constexpr.
+_TREE_MASK_SPAN = tl.constexpr(TREE_MASK_SPAN)
 # Query rows a request may have for the split path to verify it: its own rows
 # are attended in one tile. A tree verify block is at most 65 rows.
 TREE_LOCAL_ROWS = 128
@@ -84,7 +86,9 @@ def _fill_tree_relative_bias_kernel(
     row = tl.program_id(0).to(tl.int64)
     word = tl.load(row_mask_ptr + row)
     d = tl.arange(0, E)
-    visible = (d >= 64) | (((word >> tl.minimum(d, 63).to(tl.int64)) & 1) != 0)
+    visible = (d >= _TREE_MASK_SPAN) | (
+        ((word >> tl.minimum(d, _TREE_MASK_SPAN - 1).to(tl.int64)) & 1) != 0
+    )
     values = tl.where(visible, 0.0, HIDDEN)
     for h0 in range(0, num_heads, BLOCK_H):
         h = h0 + tl.arange(0, BLOCK_H)
@@ -241,8 +245,8 @@ def _tree_local_attention_kernel(
     back = tl.arange(0, LOCAL_ROWS)
     key_rows = row - back
     word = tl.load(row_mask_ptr + row)
-    bit = (word >> tl.minimum(back, 63).to(tl.int64)) & 1
-    visible = (key_rows >= qs) & ((back >= 64) | (bit != 0))
+    bit = (word >> tl.minimum(back, _TREE_MASK_SPAN - 1).to(tl.int64)) & 1
+    visible = (key_rows >= qs) & ((back >= _TREE_MASK_SPAN) | (bit != 0))
     kv_rows = tl.maximum(key_rows, 0).to(tl.int64)
     k = tl.load(
         k_ptr + kv_rows[:, None] * k_s0 + kv_head * k_s1 + dd[None, :],

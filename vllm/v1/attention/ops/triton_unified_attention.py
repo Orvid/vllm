@@ -15,6 +15,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops.tree_attention import _TREE_MASK_SPAN as TREE_MASK_SPAN
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
@@ -558,8 +559,13 @@ def kernel_unified_attention(
         )
         if USE_TREE_MASK:
             back = (query_abs_pos - seq_offset[None, :]).to(tl.int64)
-            bit = (tree_words[:, None] >> tl.minimum(tl.maximum(back, 0), 63)) & 1
-            seq_mask = seq_mask & ((back >= 64) | (bit != 0))
+            bit = (
+                tree_words[:, None]
+                >> tl.minimum(tl.maximum(back, 0), TREE_MASK_SPAN - 1)
+            ) & 1
+            seq_mask = seq_mask & (
+                (back >= TREE_MASK_SPAN) | (bit != 0)
+            )
             if TREE_WINDOW > 0:
                 seq_mask = seq_mask & ((back - tree_delta[:, None]) < TREE_WINDOW)
 
@@ -1037,7 +1043,7 @@ def unified_attention(
     # A tree row's window is positional and its slot runs up to 64 past its
     # position, so the kernel applies the window itself.
     tree_window = sliding_window_val if use_tree_mask else 0
-    tree_prune_window = tree_window + 64 if tree_window > 0 else 0
+    tree_prune_window = tree_window + TREE_MASK_SPAN if tree_window > 0 else 0
 
     # Compute chunked block size from sliding window if needed.
     chunk_size = -1

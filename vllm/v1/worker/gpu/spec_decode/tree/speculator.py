@@ -20,6 +20,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.tree.selection import make_tree_selector
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
+from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
 
 
 class TreeSpeculatorMixin:
@@ -39,6 +40,7 @@ class TreeSpeculatorMixin:
     num_query_per_req: int
     input_buffers: Any
     parallel_drafting_token_id: int
+    tree_verifier: TreeVerifier | None
 
     def __init__(self, vllm_config, device):
         super().__init__(vllm_config, device)  # type: ignore[call-arg]
@@ -84,7 +86,7 @@ class TreeSpeculatorMixin:
         canonical chain positions ``C + depth``, where the KV compaction
         relocated their KV.
         """
-        verifier = getattr(self, "tree_verifier", None)
+        verifier = self.tree_verifier
         return None if verifier is None else verifier.accepted_arenas
 
     def _generate_draft(

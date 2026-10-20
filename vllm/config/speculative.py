@@ -581,8 +581,8 @@ class SpeculativeConfig:
 
     Bounded by 64: the ancestor word is a single int64 bitmask per tree node
     (one bit per node arena, ``1 << arena`` in the TreeBuilder), so a budget
-    above 64 needs a multi-word ancestor representation that this cut does not
-    implement. ``_validate_tree`` rejects ``max_tree_budget > 64`` with a clear
+    above 64 needs a multi-word ancestor representation that this series does
+    not implement. ``_validate_tree`` rejects ``max_tree_budget > 64`` with a clear
     error rather than overflowing the word at runtime."""
     max_tree_depth: int | None = Field(default=None, ge=1)
     """Tree depth cap; default min(num_speculative_tokens, block_size-1)."""
@@ -591,8 +591,8 @@ class SpeculativeConfig:
     nodes_ceiling: int = Field(default=64, ge=1)
     """Cap on nodes_max (deployment throughput/runtime knob)."""
     tree_builder_num_warps: Literal[1, 2, 4, 8, 16] = 2
-    """Warps per request in the df2t tree-builder kernel. 2 is fastest on an
-    RTX 5090 (SM120); other GPUs may prefer a different value."""
+    """Warps per request in the tree-builder kernel (a device-local tuning
+    knob)."""
     adaptive_tree_width: bool = False
     """Adaptive tree verification: each decode step verifies the first ``w``
     nodes of every request's tree, with ``w`` picked from
@@ -2157,7 +2157,7 @@ class SpeculativeConfig:
         )
         # ``num_speculative_tokens`` is the drafter block depth (position
         # count); where its block-derived value appears, name it as such so its
-        # role (a DRAFER depth, never a verify width) is unmistakeable.
+        # role (a DRAFTER depth, never a verify width) is unmistakable.
         drafter_block_depth = (
             (int(block_size) - 1) if block_size else self.num_speculative_tokens
         )

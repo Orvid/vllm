@@ -10,7 +10,7 @@ a fully accepted path — there is no separate greedy or bonus rule and no secon
 draw at any depth, and the drafter's probability buffers are never read.
 
 Conventions mirror the test-tree oracle ``tests/.../reference_verifier.py``
-(``tree_verify_reference``, kept as TEST material per v5 SS9) exactly:
+(``tree_verify_reference``, kept as test material) exactly:
 
 * ``target_logits`` is ``[num_reqs, 1 + B, vocab]`` in verify-layout order: row
   0 is the anchor, row ``1 + arena`` is tree node ``arena``.

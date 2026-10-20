@@ -614,8 +614,7 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this builder build tree-correct metadata from
     # ``CommonAttentionMetadata.tree_verify`` (each speculative-tree row sees
     # its context and its own ancestors, not its siblings)? Speculative tree
-    # verification refuses target layers whose builder does not, unless the
-    # runner masks them itself (FlashAttention / FlexAttention).
+    # verification refuses target layers whose builder does not.
     supports_tree_verify: ClassVar[bool] = False
 
     @abstractmethod

@@ -1049,10 +1049,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             self.decode_threshold = max(next_n, 1 + spec_config.num_draft_rows_per_req)
             self.tree_max_nodes = spec_config.num_draft_rows_per_req
             self.tree_scratch_ratios = spec_config.tree_scratch_ratios
-        self.tree_token_to_req = torch.zeros(
-            scheduler_config.max_num_batched_tokens,
-            dtype=torch.int32,
-            device=self.device,
+        self.tree_token_to_req = (
+            torch.zeros(
+                scheduler_config.max_num_batched_tokens,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            if spec_config is not None and spec_config.use_tree()
+            else None
         )
         self.use_flattening = _use_flattening(self.vllm_config)
         self.supports_varlen = _supports_varlen_paged_mqa_logits()

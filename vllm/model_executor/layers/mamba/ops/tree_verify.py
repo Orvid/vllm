@@ -14,10 +14,9 @@ Rows are batch rows; request ``n`` owns rows
 their children within it.
 """
 
-import os
-
 import torch
 
+import vllm.envs as envs
 from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
 from vllm.triton_utils import tl, triton
 
@@ -317,7 +316,7 @@ def tree_gated_delta_rule(
 # formula), so it follows vLLM's tuning-knob convention: override per device
 # with VLLM_TREE_CHUNK_MAX_ROWS (a constexpr - changing it re-JITs the
 # kernel).
-TREE_CHUNK_MAX_ROWS = int(os.environ.get("VLLM_TREE_CHUNK_MAX_ROWS", "64"))
+TREE_CHUNK_MAX_ROWS = envs.VLLM_TREE_CHUNK_MAX_ROWS
 
 
 @triton.jit

@@ -157,6 +157,7 @@ def _fake_runner(device, tree_verifier, batch_size, vocab):
                 )
             ),
             compute_nans=False,
+            needs_logits_processing=np.ones(batch_size, dtype=bool),
             apply_sampling_params=apply_sampling_params,
         ),
         device=device,

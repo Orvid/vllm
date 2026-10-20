@@ -1541,8 +1541,8 @@ class FlashAttentionImpl(AttentionImpl):
                 scheduler_metadata=attn_metadata.scheduler_metadata,
                 **common,
             )
-        ctx_out = torch.empty(
-            num_tokens, *output.shape[1:], dtype=output.dtype, device=output.device
+        (ctx_out,) = current_workspace_manager().get_simultaneous(
+            ((num_tokens, *output.shape[1:]), output.dtype)
         )
 
         _, ctx_lse = flash_attn_varlen_func(

@@ -232,9 +232,9 @@ def _tree_ensure_staged(
 
     The sampler dispatch branches on ``input_batch.tree_batch``: a tree batch whose
     drafts arrived without any stashed tree (``use_trees`` False) would
-    otherwise fall through to the chain ``RejectionSampler``. DF2T never
-    populates ``draft_logits`` on the real tree path, so at T>0 a chain
-    rejection is against a meaningless ``q``. A tree decode batch must always
+    otherwise fall through to the chain ``RejectionSampler``. Tree verification
+    never populates ``draft_logits``, so at T>0 a chain rejection is against
+    a meaningless ``q``. A tree decode batch must always
     carry its trees; a batch that legitimately has none this step is the
     treeless/prefill path, which schedules no drafts (``num_draft_tokens ==
     0``) and takes the sampler path before this guard. The header guard only
@@ -760,12 +760,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._tree_width_ctl: TreeWidthController | None = None
         self._tree_pp_widths: np.ndarray | None = None
         self._decode_query_lens = {self.decode_query_len}
-        spec = getattr(self, "speculative_config", None)
-        if (
-            spec is not None
-            and getattr(spec, "use_tree", lambda: False)()
-            and spec.adaptive_tree_width
-        ):
+        spec = self.speculative_config
+        if spec is not None and spec.use_tree() and spec.adaptive_tree_width:
             ladder = spec.tree_verify_width_ladder
             self._decode_query_lens = {1 + w for w in ladder}
             # Under pipeline parallelism the drafting (last) stage chooses
@@ -786,7 +782,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # the target's stateful mixers, which commit accepted paths themselves.
         self._tree_ctx: TreeVerifyContext | None = None
         self._tree_recurrent: TreeRecurrentLayers | None = None
-        if spec is not None and getattr(spec, "use_tree", lambda: False)():
+        if spec is not None and spec.use_tree():
             assert spec.max_tree_depth is not None
             self._tree_ctx = TreeVerifyContext(
                 self.max_num_tokens,
@@ -1022,8 +1018,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         keep tree rows apart: its builder must declare it can build
         tree-correct metadata (``supports_tree_verify``). Stateful mixers
         commit through ``TreeRecurrentLayers`` instead."""
-        spec = getattr(self, "speculative_config", None)
-        if spec is None or not getattr(spec, "use_tree", lambda: False)():
+        spec = self.speculative_config
+        if spec is None or not spec.use_tree():
             return
         from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -1298,7 +1294,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Adjust the dummy token count only when the expanded draft batch
         # would exceed the token budget.
         num_reqs = min(num_tokens, self.max_num_reqs)
-        tree_ctx = getattr(self, "_tree_ctx", None)
+        tree_ctx = self._tree_ctx
         if tree_ctx is not None:
             # A dummy step fills no trees; size tree kernels for its widest.
             tree_ctx.step_width = (
@@ -1592,8 +1588,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ctl = self._tree_width_ctl
         assert ctl is not None
         width = ctl.select(slots, timed)
-        parallel_config = getattr(self, "parallel_config", None)
-        if parallel_config is not None and parallel_config.tensor_parallel_size > 1:
+        if self.parallel_config.tensor_parallel_size > 1:
             # Tensor-parallel ranks time their own steps, so their controllers
             # drift apart; they must verify the same width (or their
             # collectives mismatch) and draft the same trees: rank 0 decides.
@@ -1747,7 +1742,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
-                        tree_verify=getattr(self, "_tree_ctx", None),
+                        tree_verify=self._tree_ctx,
                     )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -1765,10 +1760,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             ):
                                 self._dummy_run(**batch)
                         self.adaptive_verification.set_initial_cost_curves(timings)
-                    if (
-                        getattr(self, "_tree_width_ctl", None) is not None
-                        and not profile_only
-                    ):
+                    if self._tree_width_ctl is not None and not profile_only:
                         self._profile_tree_width_costs(self._tree_width_ctl)
                     self.kv_connector.reset_capture_state()
 
@@ -2368,7 +2360,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         scheduled = num_draft_tokens_per_req > 0
         if not scheduled.any():
             return None
-        if not getattr(self, "_kernel_warmup", False):
+        if not self._kernel_warmup:
             missing = scheduled & ~self._tree_valid[idx_mapping_np]
             if missing.any():
                 raise RuntimeError(
@@ -2376,7 +2368,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     f"{[r for r, m in zip(req_ids, missing) if m]} that have no "
                     "drafted tree; refusing to verify drafts without a tree."
                 )
-        assert self._tree_store is not None or getattr(self, "_kernel_warmup", False)
+        assert self._tree_store is not None or self._kernel_warmup
         if self._tree_store is None:
             return None
         return TreeBatch.from_store(
@@ -2496,7 +2488,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 use_tree=self.speculative_config.use_tree(),
                 num_draft_tokens=input_batch.num_draft_tokens,
                 trees_staged=input_batch.tree_batch is not None,
-                in_kernel_warmup=getattr(self, "_kernel_warmup", False),
+                in_kernel_warmup=self._kernel_warmup,
             )
             assert self.rejection_sampler is not None
             assert self.speculator is not None
@@ -2542,12 +2534,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         of the 64-node ceiling: the plan columns beyond it are always masked
         out in the kernels.
         """
-        spec = getattr(self, "speculative_config", None)
+        spec = self.speculative_config
         if spec is None:
-            # Wiring unit tests drive the compactor through a bare namespace.
-            verifier = getattr(self, "tree_verifier", None)
-            if verifier is not None:
-                return verifier.accepted_arenas.shape[1] - 1
             return 1
         nodes_max = spec.tree_nodes_max
         return min(nodes_max, spec.max_tree_depth)
@@ -2672,11 +2660,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         host syncs on the per-step path.
         """
         verifier = self.tree_verifier
-        if verifier is None or getattr(self, "_kv_cache_views_by_name", None) is None:
+        if verifier is None or self._kv_cache_views_by_name is None:
             return
-        # No host gate: the aggregate ``(num_sampled > 1).any().item()`` check
-        # that used to guard this step was a device->host round-trip on the
-        # per-step path. The compactor is device-side and fully masked, so a
+        # No host gate: an aggregate ``(num_sampled > 1).any().item()`` check
+        # would be a device->host round-trip on the per-step path. The
+        # compactor is device-side and fully masked, so a
         # step with no accepted chain is an exact no-op (its plan kernel sets
         # every enter/stale flag 0 and the gather/scatter kernels write
         # nothing), keeping the semantics identical without reading any scalar
@@ -2754,15 +2742,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # no request needs logits processing (apply_sampling_params then
         # returns the logits untouched).
         chain_prefix_len = chain_prefix = None
-        needs_processing = getattr(self.sampler, "needs_logits_processing", None)
-        if needs_processing is None or np.any(
+        needs_processing = self.sampler.needs_logits_processing
+        if np.any(
             needs_processing[input_batch.idx_mapping_np]
         ):
             chain_prefix_len, chain_prefix = _tree_chain_context(
                 cu,
                 b_max,
                 self.device,
-                tree_batch=input_batch.tree_batch,
+                tree_batch=tree_batch,
                 cu=input_batch.cu_num_logits,
             )
 
@@ -2804,8 +2792,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_drafting=False,
                 use_fp64=self.sampler.use_fp64_gumbel,
             )
-        tree_batch = input_batch.tree_batch
-        uniform_b = tree_batch.uniform_width if tree_batch is not None else None
+        uniform_b = tree_batch.uniform_width
         if uniform_b is not None and processed.shape[0] == num_reqs * (1 + uniform_b):
             # Uniform 1+B decode: the verify rows are already laid out as
             # [num_reqs, 1 + B].
@@ -2836,7 +2823,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (
             self._tree_width_ctl is not None
             and tree_batch is not None
-            and not getattr(self, "_kernel_warmup", False)
+            and not self._kernel_warmup
         ):
             self._tree_width_ctl.observe(
                 input_batch.idx_mapping,
@@ -3351,10 +3338,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Non-last PP rank: return IntermediateTensors for sending.
             assert output_intermediate_tensors is not None
             assert self.pp_handler is not None
-            output = self.pp_handler.relay_aux_hidden_states(
+            return self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )
-            return output
         return None
 
     @torch.inference_mode()
@@ -3386,17 +3372,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch = self.pcp_manager.global_batch
             assert self.pp_handler is not None
             tree_anchors = None
-            if getattr(input_batch, "tree_batch", None) is not None:
+            if input_batch.tree_batch is not None:
                 # The verify's anchor positions, before the optimistic update
                 # below: this stage compacts its tree KV from them once the
                 # last stage's accepted arenas arrive.
                 tree_anchors = self.req_states.num_computed_tokens.gpu[
                     input_batch.idx_mapping
                 ].clone()
-            if tree_anchors is None:
-                all_decode_next = self.pp_handler.receive(input_batch)
-            else:
-                all_decode_next = self.pp_handler.receive(input_batch, tree_anchors)
+            all_decode_next = self.pp_handler.receive(input_batch, tree_anchors)
             # Optimistically update num_computed_tokens for entire batch here.
             # Will be adjusted for rejections if necessary in update_requests.
             self.postprocess_num_computed_tokens(input_batch)
@@ -3597,7 +3580,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Kernel warmup stages draft trees step after step with no
                 # take_draft_token_ids in between (its drafts are discarded),
                 # so the pending-stash guard must not fire there.
-                allow_pending_overwrite=bool(getattr(self, "_kernel_warmup", False)),
+                allow_pending_overwrite=self._kernel_warmup,
             )
             tree_widths = None
             if self._tree_pp_widths is not None:

@@ -376,7 +376,7 @@ class MambaHybridModelState(DefaultModelState):
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
-            tree_verify=getattr(input_batch, "tree_verify", None),
+            tree_verify=input_batch.tree_verify,
         )
         if self.recoverssm is not None:
             self.recoverssm.record_step(
@@ -385,7 +385,7 @@ class MambaHybridModelState(DefaultModelState):
         return attn_metadata
 
     def _tree_widths(self, input_batch: InputBatch) -> torch.Tensor | None:
-        tree_batch = getattr(input_batch, "tree_batch", None)
+        tree_batch = input_batch.tree_batch
         return None if tree_batch is None else tree_batch.widths
 
     def _tree_state_seq_lens(
