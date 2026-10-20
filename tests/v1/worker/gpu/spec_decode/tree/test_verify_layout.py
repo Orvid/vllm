@@ -10,6 +10,7 @@ with RoPE positions ``C + depth_i`` and decoupled KV slots ``C + arena_i``.
 GPU from raw deterministic tensors.
 """
 
+import numpy as np
 import pytest
 import torch
 
@@ -101,6 +102,18 @@ def _fake_batch(
 
 
 def _run(batch: dict[str, torch.Tensor]) -> None:
+    trees = batch["trees"]
+    device = batch["input_ids"].device
+    widths = np.array(
+        [t.token_ids.shape[0] if t is not None else 0 for t in trees], dtype=np.int64
+    )
+    W = int(widths.max()) if widths.size else 0
+    tok = torch.zeros(len(trees), W, dtype=torch.int64, device=device)
+    dep = torch.zeros(len(trees), W, dtype=torch.int64, device=device)
+    for r, t in enumerate(trees):
+        if t is not None:
+            tok[r, : widths[r]] = t.token_ids
+            dep[r, : widths[r]] = t.depths
     prepare_tree_inputs(
         batch["input_ids"],
         batch["positions"],
@@ -112,8 +125,9 @@ def _run(batch: dict[str, torch.Tensor]) -> None:
         batch["prefill_len"],
         batch["cu_num_logits"],
         batch["logits_indices"],
-        batch["trees"],
+        trees,
         num_new_sampled_tokens=batch["num_new_sampled_tokens"],
+        tree_batch=(tok, dep, torch.from_numpy(widths).to(device)),
     )
 
 

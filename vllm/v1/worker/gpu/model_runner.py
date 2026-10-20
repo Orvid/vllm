@@ -193,7 +193,6 @@ from vllm.v1.worker.gpu.spec_decode.tree.indexed import tree_accept_depth_cap
 from vllm.v1.worker.gpu.spec_decode.tree.mixers import TreeRecurrentLayers
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
     TreeBatch,
-    TreeDraft,
 )
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
 from vllm.v1.worker.gpu.spec_decode.utils import (
@@ -231,7 +230,7 @@ def _tree_ensure_staged(
 ) -> None:
     """Fail closed when a tree decode batch schedules drafts without trees.
 
-    The sampler dispatch branches on ``input_batch.trees``: a tree batch whose
+    The sampler dispatch branches on ``input_batch.tree_batch``: a tree batch whose
     drafts arrived without any stashed tree (``use_trees`` False) would
     otherwise fall through to the chain ``RejectionSampler``. DF2T never
     populates ``draft_logits`` on the real tree path, so at T>0 a chain
@@ -376,11 +375,10 @@ def _tree_chain_context_kernel(
 
 
 def _tree_chain_context(
-    trees: "list[TreeDraft | None]",
     cu_np: list[int],
     b_max: int,
     device: torch.device,
-    tree_batch: "TreeBatch | None" = None,
+    tree_batch: "TreeBatch",
     cu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Tree-correct accepted-chain context for the tree verify block.
@@ -400,11 +398,10 @@ def _tree_chain_context(
     padding row of a partial tree) has an empty chain.
 
     Args:
-        trees: ``[num_reqs]`` per-request trees (``None`` = no tree).
         cu_np: ``[num_reqs + 1]`` host cumulative logits offsets.
         b_max: chain-prefix table width (widest tree).
         device: device of the returned tables.
-        tree_batch: optional batched form of ``trees``; packed when omitted.
+        tree_batch: the batched form of the batches' trees.
         cu: optional device copy of ``cu_np`` (``[>= num_reqs]`` int).
 
     Returns:
@@ -419,26 +416,9 @@ def _tree_chain_context(
     if num_logits == 0:
         return chain_len_t, chain_t
     num_reqs = len(cu_np) - 1
-    if tree_batch is not None:
-        token_ids = tree_batch.token_ids
-        parents = tree_batch.parents
-        num_nodes = tree_batch.num_nodes
-    else:
-        widths = [t.token_ids.shape[0] if t is not None else 0 for t in trees]
-        W = max(widths, default=0)
-        if W == 0:
-            return chain_len_t, chain_t
-        token_ids = torch.zeros(num_reqs, W, dtype=torch.long, device=device)
-        parents = torch.full((num_reqs, W), -2, dtype=torch.long, device=device)
-        num_nodes = torch.zeros(num_reqs, dtype=torch.long, device=device)
-        for r, tree in enumerate(trees):
-            if tree is None:
-                continue
-            n = widths[r]
-            token_ids[r, :n] = tree.token_ids
-            parents[r, :n] = tree.parents
-            live = getattr(tree, "num_nodes", None)
-            num_nodes[r] = live.clamp(max=n) if live is not None else n
+    token_ids = tree_batch.token_ids
+    parents = tree_batch.parents
+    num_nodes = tree_batch.num_nodes
     W = token_ids.shape[1]
     if cu is None:
         cu = async_tensor_h2d(np.asarray(cu_np, dtype=np.int64), device=device)
@@ -2331,7 +2311,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
             slot_positions=slot_positions,
-            trees=trees,
             tree_batch=tree_batch,
             tree_verify=self._tree_ctx if tree_batch is not None else None,
             is_padding=is_padding,
@@ -2498,7 +2477,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
-        elif input_batch.trees is not None:
+        elif input_batch.tree_batch is not None:
             # Traversal verification of the drafted tree. The tree was
             # stashed on the batch by the worker's draft-token handler (read
             # fresh from the speculator's graph-replayed builder buffers); the
@@ -2516,7 +2495,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             _tree_ensure_staged(
                 use_tree=self.speculative_config.use_tree(),
                 num_draft_tokens=input_batch.num_draft_tokens,
-                trees_staged=input_batch.trees is not None,
+                trees_staged=input_batch.tree_batch is not None,
                 in_kernel_warmup=getattr(self, "_kernel_warmup", False),
             )
             assert self.rejection_sampler is not None
@@ -2703,9 +2682,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # nothing), keeping the semantics identical without reading any scalar
         # back to the host.
         num_sampled = verifier.num_sampled[: input_batch.num_reqs]
-        trees = input_batch.trees
-        if not trees:
+        tree_batch = input_batch.tree_batch
+        if tree_batch is None or not tree_batch.drafts:
             return
+        trees = tree_batch.drafts
         compaction = self._tree_compaction
         if compaction is None:
             # The real compactor is built inside ``initialize_kv_cache`` from
@@ -2749,8 +2729,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         empty tree: a plain single-token draw from their anchor row — never
         dropped, and never crashes the worker.
         """
-        trees = input_batch.trees
-        assert trees is not None
+        tree_batch = input_batch.tree_batch
+        assert tree_batch is not None
+        trees = tree_batch.drafts
         assert self.tree_verifier is not None
         assert self.sampler is not None
         num_reqs = input_batch.num_reqs
@@ -2778,7 +2759,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             needs_processing[input_batch.idx_mapping_np]
         ):
             chain_prefix_len, chain_prefix = _tree_chain_context(
-                trees,
                 cu,
                 b_max,
                 self.device,
@@ -2839,35 +2819,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for r, b in enumerate(b_vals):
                 rows[r, : 1 + b] = np.arange(cu[r], cu[r] + 1 + b)
             row_tokens = row_draws[async_tensor_h2d(rows, device=self.device)]
-        if tree_batch is not None:
-            token_ids = tree_batch.token_ids
-            parents = tree_batch.parents
-            num_nodes = tree_batch.num_nodes
-            cap = self._tree_accept_depth_cap(input_batch)
-            if cap is not None:
-                # Nodes past a request's cap hold no token, so the walk stops
-                # before them.
-                token_ids = torch.where(tree_batch.depths > cap[:, None], -1, token_ids)
-                # The walk reads both with one row stride (contiguous() keeps
-                # a single packed row's stride).
-                parents = torch.empty_like(token_ids).copy_(parents)
-        else:
-            token_ids = torch.zeros(
-                num_reqs, b_max, dtype=torch.long, device=self.device
-            )
-            parents = torch.full(
-                (num_reqs, b_max), -2, dtype=torch.long, device=self.device
-            )
-            num_nodes = torch.zeros(num_reqs, dtype=torch.long, device=self.device)
-            for r, (tree, b) in enumerate(zip(trees, b_vals)):
-                if tree is None:
-                    continue
-                token_ids[r, :b] = tree.token_ids
-                parents[r, :b] = tree.parents
-                # Delimit by the LIVE node count, not the buffer width: padding
-                # columns [num_nodes, b) must never be matched.
-                live = getattr(tree, "num_nodes", None)
-                num_nodes[r] = live.clamp(min=0, max=b) if live is not None else b
+        token_ids = tree_batch.token_ids
+        parents = tree_batch.parents
+        num_nodes = tree_batch.num_nodes
+        cap = self._tree_accept_depth_cap(input_batch)
+        if cap is not None:
+            # Nodes past a request's cap hold no token, so the walk stops
+            # before them.
+            token_ids = torch.where(tree_batch.depths > cap[:, None], -1, token_ids)
+            # The walk reads both with one row stride (contiguous() keeps
+            # a single packed row's stride).
+            parents = torch.empty_like(token_ids).copy_(parents)
         sampled, num_sampled = self.tree_verifier.walk(
             row_tokens, token_ids, parents, num_nodes
         )
@@ -3628,9 +3590,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._store_trees(input_batch, tree_packed)
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch,
-                self.req_states.draft_tokens[
-                    input_batch.idx_mapping, :num_spec_tokens
-                ],
+                self.req_states.draft_tokens[input_batch.idx_mapping, :num_spec_tokens],
                 tree_packed=(
                     tree_packed if input_batch.has_structured_output_reqs else None
                 ),

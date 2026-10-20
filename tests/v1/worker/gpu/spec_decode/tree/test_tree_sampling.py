@@ -28,9 +28,45 @@ from vllm.v1.worker.gpu.sample.thinking_budget import (
     ThinkingBudgetState,
     apply_thinking_budget,
 )
+from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeBatch
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
 
 _DEVICES = ["cuda"]
+
+
+def _fake_tree_batch(trees, device):
+    """Pack per-request trees into the batched TreeBatch the runner uses."""
+    import numpy as np
+
+    n = len(trees)
+    widths = np.array(
+        [t.token_ids.shape[0] if t is not None else 0 for t in trees], dtype=np.int64
+    )
+    W = int(widths.max()) if widths.size else 0
+    tok = torch.zeros(n, W, dtype=torch.long, device=device)
+    dep = torch.zeros(n, W, dtype=torch.long, device=device)
+    par = torch.full((n, W), -2, dtype=torch.long, device=device)
+    for r, t in enumerate(trees):
+        if t is None:
+            continue
+        k = widths[r]
+        tok[r, :k] = t.token_ids
+        dep[r, :k] = t.depths
+        par[r, :k] = t.parents
+    arena = torch.arange(W, device=device).expand(n, W)
+    words = torch.zeros(n, W, dtype=torch.long, device=device)
+    num_nodes = torch.from_numpy(widths).to(device)
+    return TreeBatch(
+        token_ids=tok,
+        depths=dep,
+        parents=par,
+        arena=arena,
+        words=words,
+        num_nodes=num_nodes,
+        widths=num_nodes,
+        widths_np=widths,
+        drafts=list(trees),
+    )
 
 
 def _make_tree(tokens, parents, depths, device, num_nodes=None):
@@ -61,7 +97,8 @@ def _chain_fixture(device):
     trees = [
         _make_tree([11, 5, 3, 9], [-1, -1, 0, 1], [1, 1, 2, 2], device, num_nodes=4)
     ]
-    chain_len, chain = _tree_chain_context(trees, [0, 5], 4, device)
+    tree_batch = _fake_tree_batch(trees, device)
+    chain_len, chain = _tree_chain_context([0, 5], 4, device, tree_batch)
     return trees, chain_len, chain, 16
 
 

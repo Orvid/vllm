@@ -189,7 +189,7 @@ def _fake_runner(device, tree_verifier, batch_size, vocab):
     # The compactor is built once from the profiling-time reservation in the
     # real runner (which raises if compaction runs without one). Build it
     # the same way here.
-    
+
     from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
     fake._tree_compaction = TreeKVCompaction(
@@ -289,7 +289,6 @@ def test_df2t_per_step_verify_path_is_host_sync_free(uniform):
             tree_batch.drafts,
             tree_batch=(tree_batch.token_ids, tree_batch.depths, tree_batch.widths),
         )
-        ib.trees = tree_batch.drafts
         ib.tree_batch = tree_batch
         return GPUModelRunner._tree_verify(fake, logits, ib)
 
@@ -348,6 +347,18 @@ def test_df2t_verify_layout_rewrite_is_host_sync_free():
     seq_lens = torch.ones(num_reqs, dtype=torch.int32, device=device) * 50
     prefill = torch.zeros(num_reqs, dtype=torch.int32, device=device)
     li = torch.zeros(total, dtype=torch.int64, device=device)
+    # The device rewrite consumes the batched tree_batch; pack it the way the
+    # runner does (prepare_tree_inputs packs nothing itself).
+    widths = np.array(
+        [t.token_ids.shape[0] if t is not None else 0 for t in trees], dtype=np.int64
+    )
+    W = int(widths.max())
+    tok_t = torch.zeros(num_reqs, W, dtype=torch.int64, device=device)
+    dep_t = torch.zeros(num_reqs, W, dtype=torch.int64, device=device)
+    for r, t in enumerate(trees):
+        if t is not None:
+            tok_t[r, : widths[r]] = t.token_ids
+            dep_t[r, : widths[r]] = t.depths
     with _CountingSync() as cnt:
         prepare_tree_inputs(
             input_ids,
@@ -361,6 +372,7 @@ def test_df2t_verify_layout_rewrite_is_host_sync_free():
             cu,
             li,
             trees,
+            tree_batch=(tok_t, dep_t, torch.from_numpy(widths).to(device)),
         )
     assert cnt.counts == {
         "item": 0,

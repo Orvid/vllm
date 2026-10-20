@@ -10,7 +10,6 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import async_tensor_h2d
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
@@ -130,11 +129,9 @@ class InputBatch:
     # slot-position equivalent of ``positions`` (see ``prepare_tree_inputs``).
     slot_positions: torch.Tensor | None = None
 
-    # [num_reqs] per-request df2t TreeDraft from the scheduler carry, or None
-    # for non-tree batches. Populated in prepare_inputs for the sample step.
-    trees: "list[TreeDraft | None] | None" = None
-    # The same trees as batched [num_reqs, W] device tensors (``trees`` holds
-    # per-request views of them).
+    # The batch's trees as batched [num_reqs, W] device tensors, populated in
+    # prepare_inputs for the sample step; ``drafts`` holds the per-request
+    # ``TreeDraft`` views and is None for non-tree batches.
     tree_batch: "TreeBatch | None" = None
     # The batch's per-row tree structure (a ``TreeVerifyContext``, filled for
     # this step) when it verifies trees, for tree-aware attention builders.
@@ -667,11 +664,12 @@ def prepare_tree_inputs(
         prefill_len: [max_num_reqs] int32.
         cu_num_logits: [num_reqs + 1] int32.
         logits_indices: [total_num_logits] int64 (unused on the device path).
-        trees: [num_reqs] per-request TreeDraft or None (unchanged).
+        trees: [num_reqs] per-request TreeDraft or None (unchanged; consumed
+            by the CPU reference path).
         num_new_sampled_tokens: anchor rows per request (1 for LLM).
-        tree_batch: optional ``(token_ids, depths, widths)`` batched device
-            tensors of ``trees`` (``[R, W]`` row-strided / ``[R]``); packed
-            from ``trees`` when omitted. Node arenas are their column index.
+        tree_batch: required ``(token_ids, depths, widths)`` batched device
+            tensors of ``trees`` (``[R, W]`` row-strided / ``[R]``). Node
+            arenas are their column index.
 
     """
     num_reqs = idx_mapping.shape[0]
@@ -692,10 +690,9 @@ def prepare_tree_inputs(
             num_new_sampled_tokens=num_new_sampled_tokens,
         )
         return
-    if tree_batch is None:
-        tree_batch = _tree_batch_from_drafts(trees, num_reqs, input_ids.device)
-        if tree_batch is None:
-            return
+    assert tree_batch is not None, (
+        "the device tree-block rewrite requires the batched tree_batch"
+    )
     tok, dep, widths_t = tree_batch
     assert tok.stride(0) == dep.stride(0) and tok.stride(1) == dep.stride(1) == 1
     # ``logits_indices`` was already written with these exact values by
@@ -765,26 +762,6 @@ def prepare_tree_mrope_positions(
         NUM_DIMS=mrope_positions.shape[0],
         MAX_NODE=triton.next_power_of_2(max_width),
     )
-
-
-def _tree_batch_from_drafts(
-    trees: "Sequence[TreeDraft | None]", num_reqs: int, device: torch.device
-) -> tuple[torch.Tensor, ...] | None:
-    """Pack per-request trees into ``(token_ids, depths, widths)`` ``[R, W]`` /
-    ``[R]`` device tensors without host scalar reads."""
-    widths = [t.token_ids.shape[0] if t is not None else 0 for t in trees[:num_reqs]]
-    W = max(widths, default=0)
-    if W == 0:
-        return None
-    buf = torch.zeros(2, num_reqs, W, dtype=torch.int64, device=device)
-    for r, tr in enumerate(trees[:num_reqs]):
-        if tr is None:
-            continue
-        n = widths[r]
-        buf[0, r, :n] = tr.token_ids
-        buf[1, r, :n] = tr.depths
-    widths_t = async_tensor_h2d(np.asarray(widths, dtype=np.int64), device=device)
-    return buf[0], buf[1], widths_t
 
 
 @triton.jit

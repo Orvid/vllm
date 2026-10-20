@@ -23,6 +23,7 @@ from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     tree_verify_reference,
 )
+from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeBatch
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import (
     TreeVerifier,
 )
@@ -197,6 +198,62 @@ def _reference_runs(
         out_lists.append(out)
         num_accepted.append(nacc)
     return out_lists, num_accepted
+
+
+def _fake_tree_batch(entries, device):
+    """Build a TreeBatch from per-request SimpleNamespace drafts."""
+    import numpy as np
+
+    n = len(entries)
+    widths = np.array(
+        [
+            (e.token_ids.shape[0] if hasattr(e, "token_ids") else e.depths.shape[0])
+            if e is not None
+            else 0
+            for e in entries
+        ],
+        dtype=np.int64,
+    )
+    W = int(widths.max()) if widths.size else 0
+    tok = torch.zeros(n, W, dtype=torch.long, device=device)
+    dep = torch.zeros(n, W, dtype=torch.long, device=device)
+    par = torch.full((n, W), -2, dtype=torch.long, device=device)
+    for r, e in enumerate(entries):
+        if e is None:
+            continue
+        k = widths[r]
+        tok[r, :k] = getattr(e, "token_ids", tok.new_zeros(k))
+        dep[r, :k] = e.depths
+        par[r, :k] = getattr(e, "parents", par[r, :k])
+    arena = torch.arange(W, device=device).expand(n, W)
+    words = torch.zeros(n, W, dtype=torch.long, device=device)
+    num_nodes = torch.from_numpy(widths).to(device)
+    from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
+
+    drafts = [
+        None
+        if e is None
+        else TreeDraft(
+            token_ids=tok[r, : widths[r]],
+            depths=dep[r, : widths[r]],
+            parents=par[r, : widths[r]],
+            arena=arena[r, : widths[r]],
+            words=words[r, : widths[r]],
+            num_nodes=num_nodes[r : r + 1],
+        )
+        for r, e in enumerate(entries)
+    ]
+    return TreeBatch(
+        token_ids=tok,
+        depths=dep,
+        parents=par,
+        arena=arena,
+        words=words,
+        num_nodes=num_nodes,
+        widths=num_nodes,
+        widths_np=widths,
+        drafts=drafts,
+    )
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -508,14 +565,17 @@ def test_model_runner_df2t_tree_verify_output_contract():
     ib.cu_num_logits = cu
     ib.cu_num_logits_np = cu_np
     ib.seq_lens = torch.ones(num_reqs, dtype=torch.int32, device=device) * 50
-    ib.trees = [
-        SimpleNamespace(
-            token_ids=token_ids[r, : int(num_nodes[r])].to(device),
-            parents=parents[r, : int(num_nodes[r])].to(device),
-            depths=_compute_tree_depths(parents[r, : int(num_nodes[r])]).to(device),
-        )
-        for r in range(num_reqs)
-    ]
+    ib.tree_batch = _fake_tree_batch(
+        [
+            SimpleNamespace(
+                token_ids=token_ids[r, : int(num_nodes[r])].to(device),
+                parents=parents[r, : int(num_nodes[r])].to(device),
+                depths=_compute_tree_depths(parents[r, : int(num_nodes[r])]).to(device),
+            )
+            for r in range(num_reqs)
+        ],
+        device,
+    )
 
     tree_verifier = TreeVerifier(num_reqs, B, vocab, device)
     ss = SamplingStates(num_reqs, vocab)
@@ -553,6 +613,7 @@ def test_model_runner_df2t_tree_verify_output_contract():
             apply_sampling_params=apply_sampling_params,
         ),
         device=device,
+        speculative_config=None,
         _kv_cache_views_by_name={"layer.0": kv_view},
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[
@@ -578,10 +639,13 @@ def test_model_runner_df2t_tree_verify_output_contract():
     fake_self._tree_finish_verify = MethodType(
         GPUModelRunner._tree_finish_verify, fake_self
     )
+    fake_self._tree_accept_depth_cap = MethodType(
+        GPUModelRunner._tree_accept_depth_cap, fake_self
+    )
     # The compactor is built once from the profiling-time reservation in the
     # real runner (which raises if compaction runs without one); build it
     # the same way here.
-    
+
     from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
     fake_self._tree_compaction = TreeKVCompaction(
@@ -649,14 +713,17 @@ def test_model_runner_df2t_tree_verify_mixed_batch():
     ib.cu_num_logits = cu
     ib.cu_num_logits_np = cu_np
     ib.seq_lens = torch.ones(num_reqs, dtype=torch.int32, device=device) * 50
-    ib.trees = [
-        SimpleNamespace(
-            token_ids=token_ids[0, :2],
-            parents=parents[0, :2],
-            depths=_compute_tree_depths(parents[0, :2]).to(device),
-        ),
-        None,
-    ]
+    ib.tree_batch = _fake_tree_batch(
+        [
+            SimpleNamespace(
+                token_ids=token_ids[0, :2],
+                parents=parents[0, :2],
+                depths=_compute_tree_depths(parents[0, :2]).to(device),
+            ),
+            None,
+        ],
+        device,
+    )
 
     ss = SamplingStates(num_reqs, vocab)
     ss.temperature.np[:] = 0.0
@@ -684,6 +751,7 @@ def test_model_runner_df2t_tree_verify_mixed_batch():
             apply_sampling_params=apply_sampling_params,
         ),
         device=device,
+        speculative_config=None,
         _kv_cache_views_by_name={"layer.0": kv_view},
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[
@@ -709,10 +777,13 @@ def test_model_runner_df2t_tree_verify_mixed_batch():
     fake_self._tree_finish_verify = MethodType(
         GPUModelRunner._tree_finish_verify, fake_self
     )
+    fake_self._tree_accept_depth_cap = MethodType(
+        GPUModelRunner._tree_accept_depth_cap, fake_self
+    )
     # The compactor is built once from the profiling-time reservation in the
     # real runner (which raises if compaction runs without one); build it
     # the same way here.
-    
+
     from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
     fake_self._tree_compaction = TreeKVCompaction(
@@ -838,8 +909,7 @@ def _tree_compaction_ib(num_reqs, trees):
     return SimpleNamespace(
         num_reqs=num_reqs,
         num_reqs_after_padding=num_reqs,
-        trees=trees,
-        tree_batch=None,
+        tree_batch=_fake_tree_batch(trees, torch.device("cuda")),
         idx_mapping=torch.arange(num_reqs, dtype=torch.int32, device="cuda"),
         idx_mapping_np=np.arange(num_reqs),
     )
@@ -993,7 +1063,7 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
     # The compactor is built once from the profiling-time reservation in the
     # real runner (which raises if compaction runs without one); build it
     # the same way here.
-    
+
     from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
     fake_self._tree_compaction = TreeKVCompaction(
@@ -1079,7 +1149,7 @@ def test_model_runner_df2t_compaction_wiring_noop_cases():
         )
         # The compactor is built once from the profiling-time reservation in
         # the real runner; build it the same way here instead of relying on
-        # the runner's 
+        # the runner's
         from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
         fake_self._tree_compaction = TreeKVCompaction(
@@ -1129,9 +1199,6 @@ def test_model_runner_df2t_compaction_wiring_noop_cases():
         device=device,
     )
     ib_no_attrs = _tree_compaction_ib(num_reqs, [None, None])
-    ib_no_attrs.trees = [
-        SimpleNamespace(depths=torch.zeros(4, dtype=torch.long, device=device))
-    ] * num_reqs
     fake_self._tree_chain_width = GPUModelRunner._tree_chain_width.__get__(fake_self)
     GPUModelRunner._compact_tree_accepted_kv(fake_self, ib_no_attrs)
     assert torch.equal(storage, snapshot)
