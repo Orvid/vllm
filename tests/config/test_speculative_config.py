@@ -69,7 +69,10 @@ def test_tree_resolution():
     cfg = _build()
     assert cfg.tree_budget == cfg.max_tree_budget == 64
     assert cfg.max_tree_depth == 15
-    assert cfg.parallel_drafting
+    # Tree draining is declared by the drafter, not forced by the tree
+    # config; the tree reservations short-circuit the parallel_drafting math.
+    assert not cfg.parallel_drafting
+    assert cfg.max_num_new_slots_for_drafting == cfg.max_tree_budget
 
 
 def test_tree_accepts_drafter_without_candidate_head():
@@ -80,8 +83,21 @@ def test_tree_accepts_drafter_without_candidate_head():
 
 
 def test_tree_rejects_sequential_drafters():
+    """A non-tree-capable drafter passes config validation and fails at
+    speculator construction: the capability is declared on the drafter class
+    (``supports_tree_proposals``), not hard-coded in the config."""
+    from vllm.v1.worker.gpu.spec_decode.tree.speculator import (
+        tree_speculator_class,
+    )
+
+    class _SequentialDrafter:
+        pass
+
     with pytest.raises(ValueError, match="in parallel"):
-        _build(method="ngram", draft_model_config=None)
+        tree_speculator_class(_SequentialDrafter)
+    # The config itself accepts the method; the runtime construction gate is
+    # the sequence drafter's missing declaration.
+    _build(method="ngram", draft_model_config=None)
 
 
 def test_tree_rejects_tree_budget_over_ceiling():

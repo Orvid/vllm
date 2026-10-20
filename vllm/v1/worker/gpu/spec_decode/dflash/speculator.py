@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -43,6 +43,8 @@ logger = init_logger(__name__)
 
 
 class DFlashSpeculator(DraftModelSpeculator):
+    # Declares the drafter can be driven by tree verification.
+    supports_tree_proposals: ClassVar[bool] = True
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):

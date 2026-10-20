@@ -120,6 +120,16 @@ class CandidateHeadProposal(DraftProposal):
     def num_positions(self) -> int:
         return self._ids.shape[1]
 
+    @property
+    def ids(self) -> torch.Tensor:
+        """``[R, S, K]`` the head's candidates."""
+        return self._ids
+
+    @property
+    def scores(self) -> torch.Tensor:
+        """``[R, S, K, K]`` conditional logits between the candidates."""
+        return self._scores
+
     def marginal_logits(self) -> torch.Tensor | None:
         return None
 

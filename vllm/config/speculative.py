@@ -73,7 +73,6 @@ DSparkModelTypes = Literal["dspark"]
 TreeSelectionMethod = Literal["df2t"]
 # Methods whose drafters propose every draft position in parallel, so their
 # per-position candidates can be selected into a tree.
-_TREE_DRAFT_METHODS = frozenset({"dflash", "dspark"})
 EagleModelTypes = Literal[
     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
 ]
@@ -1213,14 +1212,6 @@ class SpeculativeConfig:
             )
             self.method = "mtp"
 
-        if self.use_tree() and self.method not in _TREE_DRAFT_METHODS:
-            # Fail closed: most methods never reach the tree validation below.
-            raise ValueError(
-                "tree verification needs a drafter that proposes every draft "
-                f"position in parallel (methods {sorted(_TREE_DRAFT_METHODS)}); "
-                f"got method={self.method!r}."
-            )
-
         if self.model is None and self.num_speculative_tokens is not None:
             if self.method == "mtp":
                 if self.target_model_config is None:
@@ -2129,7 +2120,6 @@ class SpeculativeConfig:
         return self.num_speculative_tokens
 
     def _validate_tree(self) -> None:
-        self.parallel_drafting = True
         if self.num_speculative_tokens is None:
             raise ValueError("tree verification requires num_speculative_tokens")
         if self.tree_budget is None:

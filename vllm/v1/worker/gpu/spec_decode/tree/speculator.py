@@ -24,7 +24,13 @@ from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
 
 class TreeSpeculatorMixin:
     """Mixed in ahead of a drafter class that implements ``_draft_forward``
-    (see :func:`tree_speculator_class`)."""
+    (see :func:`tree_speculator_class`).
+
+    The mixin is always composed with a concrete drafter
+    (``TreeSpeculatorMixin`` ahead of it in the MRO), so the ``super()``
+    forward calls and the drafter seam methods it invokes exist at runtime;
+    mypy sees the bare mixin and is silenced on those calls.
+    """
 
     # Provided by the drafter class.
     max_num_reqs: int
@@ -94,8 +100,10 @@ class TreeSpeculatorMixin:
         tokens (emit order) as this request's draft tokens. The drafter's
         chain-sampling tail is never invoked."""
         if attn_metadata is None:
-            # Dummy/profile runs take the plain drafter path unchanged.
-            super()._generate_draft(
+            # Dummy/profile runs take the plain drafter path unchanged. The
+            # mixin is always composed with a concrete drafter, so the seam
+            # method exists at runtime.
+            super()._generate_draft(  # type: ignore[misc]
                 num_reqs,
                 num_tokens_padded,
                 attn_metadata,
@@ -178,8 +186,13 @@ class TreeSpeculatorMixin:
 
 
 def tree_speculator_class(drafter_cls: type) -> type:
-    """The tree-drafting variant of a candidate-producing drafter class."""
-    if not hasattr(drafter_cls, "_draft_forward"):
+    """The tree-drafting variant of a candidate-producing drafter class.
+
+    The drafter declares tree support via ``supports_tree_proposals``: it
+    must expose ``_draft_forward``/``_draft_sample`` (a forward/sample split
+    that the mixin recombines for tree selection).
+    """
+    if not getattr(drafter_cls, "supports_tree_proposals", False):
         raise ValueError(
             f"{drafter_cls.__name__} does not propose its draft positions in "
             "parallel, so it cannot drive tree verification."

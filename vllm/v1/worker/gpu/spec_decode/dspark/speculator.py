@@ -24,7 +24,7 @@ backbone forward AND the sequential Markov sampling.
 """
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -164,6 +164,8 @@ class DSparkProposal(DraftProposal):
 
 
 class DSparkSpeculator(DFlashSpeculator):
+    # Declares the drafter can be driven by tree verification.
+    supports_tree_proposals: ClassVar[bool] = True
     _speculator_name = "DSpark"
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):

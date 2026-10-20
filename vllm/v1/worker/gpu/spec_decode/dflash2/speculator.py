@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
+from typing import Any, ClassVar, cast
 
 import torch
 
@@ -10,7 +10,10 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.tree.proposal import CandidateHeadProposal
+from vllm.v1.worker.gpu.spec_decode.tree.proposal import (
+    CandidateHeadProposal,
+    DraftProposal,
+)
 
 
 @triton.jit
@@ -187,6 +190,8 @@ class CandidateSampler:
 
 
 class DFlash2Speculator(DFlashSpeculator):
+    # Declares the drafter can be driven by tree verification.
+    supports_tree_proposals: ClassVar[bool] = True
     _speculator_name = "DFlash2"
     _candidate_top_k_key = "selector_top_k"
 
@@ -246,11 +251,12 @@ class DFlash2Speculator(DFlashSpeculator):
             )
         )
 
-    def _draft_sample(self, proposal: CandidateHeadProposal) -> None:
+    def _draft_sample(self, proposal: DraftProposal) -> None:
         """The candidate walk tail over the proposal's head (not used by tree
         verification, which never calls this method)."""
-        ids = proposal._ids
-        scores = proposal._scores
+        proposal = cast(CandidateHeadProposal, proposal)
+        ids = proposal.ids
+        scores = proposal.scores
         num_reqs = ids.shape[0]
         num_sample = num_reqs * self.num_speculative_steps
         self.candidate_sampler.sample(

@@ -104,7 +104,35 @@ class InputProcessor:
                 build_custom_logits_processors_params_validator,
             )
 
-            return build_custom_logits_processors_params_validator(custom_logitsprocs)
+            validate = build_custom_logits_processors_params_validator(
+                custom_logitsprocs
+            )
+            spec = self.speculative_config
+            if spec is not None and spec.use_tree():
+                # Custom processors are written for the chain layout (they read
+                # arena-order input_ids); under a tree they would silently get
+                # the wrong context, so a tree run rejects them at admission.
+                if custom_logitsprocs:
+                    raise ValueError(
+                        "speculative tree verification cannot be combined with "
+                        "global custom logits processors; run without "
+                        "tree_selection or without custom logits processors."
+                    )
+
+                def validate_with_tree_rejection(
+                    sampling_params: SamplingParams,
+                ) -> None:
+                    if sampling_params.custom_logits_processors:
+                        raise ValueError(
+                            "speculative tree verification cannot be combined "
+                            "with request-level custom logits processors; run "
+                            "without tree_selection or without custom logits "
+                            "processors."
+                        )
+                    validate(sampling_params)
+
+                return validate_with_tree_rejection
+            return validate
 
         from vllm.v1.sample.logits_processor import (
             validate_logits_processors_parameters,
