@@ -3134,13 +3134,12 @@ class VllmConfig:
             )
 
         # Fail closed on targets whose mask the FlashAttention tree path
-        # cannot compose with the tree mask: the FA4 commit kernel dispatches
-        # ``mask_mod = rswa_mask_mod_fn or mm_mask_mod or tree_mask_mod`` and
-        # the FA2/3 split has no window/R-SWA handling, so an R-SWA or
-        # mm-prefix (prefix-LM) target would silently run the verify WITHOUT
-        # the tree mask while causal is already False (tree siblings attend
-        # each other). Triton and Flex verify windowed trees by position; the
-        # MLA index-list backends carry their own window handling.
+        # cannot compose with the tree mask: the FA2/3 split has no
+        # window/R-SWA handling, so an R-SWA or mm-prefix (prefix-LM) target
+        # would silently run the verify WITHOUT the tree mask while causal is
+        # already False (tree siblings attend each other). Triton and Flex
+        # verify windowed trees by position; the MLA index-list backends
+        # carry their own window handling.
         model_config = self.model_config
         if (
             model_config is not None
@@ -3148,16 +3147,17 @@ class VllmConfig:
         ):
             raise ValueError(
                 "tree speculative verification is not supported on an R-SWA "
-                "attention target (rswa_window is set): the FA4 commit kernel "
-                "dispatches the R-SWA mask before the tree mask, so the "
-                "tree mask would be silently dropped while causal is already "
-                "False. Disable R-SWA for the tree-verified target."
+                "attention target (rswa_window is set): the FlashAttention "
+                "tree-verify split cannot compose the tree mask with the "
+                "R-SWA mask, so the tree mask would be silently dropped while "
+                "causal is already False. Disable R-SWA for the tree-verified "
+                "target."
             )
         if model_config is not None and getattr(model_config, "is_mm_prefix_lm", False):
             raise ValueError(
                 "tree speculative verification is not supported on an mm-prefix "
-                "(prefix-LM) multimodal target: the FA4 commit kernel "
-                "dispatches the mm-prefix mask before the tree mask, so "
+                "(prefix-LM) multimodal target: the FlashAttention tree-verify "
+                "split cannot compose the tree mask with the mm-prefix mask, so "
                 "the tree mask would be silently dropped. Disable mm-prefix "
                 "attention for the tree-verified target."
             )

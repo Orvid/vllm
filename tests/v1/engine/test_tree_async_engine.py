@@ -47,7 +47,6 @@ def _run_engine(
             "method": method,
             "model": _DRAFT,
             "num_speculative_tokens": 15,
-            "tree_attention_backend": "flex",
             "tree_selection": "df2t",
             # Keep the batch budget small enough that two requests actually
             # overlap in the async queue under the tree-budget reservation

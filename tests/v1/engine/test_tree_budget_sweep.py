@@ -58,7 +58,6 @@ def _run_engine(
         "tree_selection": "df2t",
         "model": _DRAFT,
         "num_speculative_tokens": 15,
-        "tree_attention_backend": "flex",
         "tree_budget": tree_budget,
         "max_tree_budget": tree_budget,
         "max_tree_depth": _DEPTH,

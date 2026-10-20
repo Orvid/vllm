@@ -630,7 +630,6 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
-        tree_mask_attach: Callable[[dict[str, Any]], None] | None = None,
         tree_verify: Any = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass.
@@ -714,11 +713,6 @@ class ModelCudaGraphManager(CudaGraphManager):
             if desc.num_ubatches > 1:
                 # Prepare and park threads before capture; finish runs inside it.
                 assert self.ubatch_runner is not None
-                if tree_mask_attach is not None:
-                    raise RuntimeError(
-                        "tree CUDA-graph capture does not support "
-                        "microbatched (DBO) FULL graphs."
-                    )
                 input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
                 input_block_tables = block_tables.get_dummy_block_tables(num_reqs)
                 set_dcp_capture_context(
@@ -767,16 +761,6 @@ class ModelCudaGraphManager(CudaGraphManager):
                 pcp_manager=pcp_manager,
                 tree_verify=tree_verify,
             )
-            if tree_mask_attach is not None and desc.cg_mode == CUDAGraphMode.FULL:
-                # df2t: bake the tree-verify mask_mod + its persistent aux
-                # pool addresses into FULL (uniform 1+B decode) metadata only.
-                # The tree mask's q_idx layout is defined just for the
-                # (num_reqs, 1+B) verify block; a PIECEWISE descriptor may
-                # later replay a mixed/prefill batch at a different query
-                # layout, so it must never bake this mask. df2t mixed batches
-                # run eager instead (see GPUModelRunner dispatch).
-                assert attn_metadata is not None
-                tree_mask_attach(attn_metadata)
 
             # Capture with dummy rows marked as padding.
             input_buffers.is_padding.fill_(True)

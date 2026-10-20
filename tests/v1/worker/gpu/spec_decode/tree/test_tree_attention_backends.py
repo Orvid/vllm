@@ -48,7 +48,6 @@ def _spec_config():
         max_tree_budget=64,
         num_draft_rows_per_req=64,
         num_speculative_tokens=5,
-        tree_attention_backend="fa4",
         enable_adaptive_verification=False,
         parallel_drafting=False,
         draft_sample_method="probabilistic",

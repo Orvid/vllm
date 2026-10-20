@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from copy import deepcopy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -206,12 +206,6 @@ from vllm.v1.worker.gpu.structured_outputs import (
     StructuredOutputsWorker,
     grammar_invalid_drafts,
 )
-
-if TYPE_CHECKING:
-    from vllm.v1.attention.backends.flex_attention import (
-        BlockSparsityHint,
-        FlexAttentionMetadata,
-    )
 from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchRunner,
     UBatchState,
@@ -631,40 +625,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing = StepTimingCollector()
         self.adaptive_verification: AdaptiveVerificationManager | None = None
-        # flex tree verify: per-request mask inputs staged by
-        # ``prepare_inputs`` and attached to the Flex metadata in
-        # ``execute_model``. Stays None except on flex-tree batches.
-        self._pending_tree_flex_mask: (
-            tuple[
-                int,
-                torch.Tensor,
-                torch.Tensor,
-                int,
-                dict[str, int | None],
-                torch.Tensor | None,
-            ]
-            | None
-        ) = None
-        # Cached flex tree mask mods keyed by (budget, window, doc_ids buffer):
-        # the same closure and captured pool tensors across steps keep torch
-        # compile guards stable (see _tree_flex_mask_mod).
-        self._tree_flex_masks: dict[
-            tuple[int, int | None, int], tuple[Callable, BlockSparsityHint]
-        ] = {}
-        # fa4 tree verify: same staging for the FlashAttention-4 mask_mod
-        # vehicle (``tree_attention_backend == "fa4"``, the default). Stays
-        # None except on fa4-tree batches.
-        self._pending_tree_fa4_mask: (
-            tuple[
-                int,
-                torch.Tensor,
-                torch.Tensor,
-                int,
-                dict[str, int | None] | None,
-                torch.Tensor | None,
-            ]
-            | None
-        ) = None
         # tree device-resident tree carry: one packed row per request state
         # (tokens | depths | parents | words | num_nodes, see TreeBuilder),
         # written after each draft and gathered by the next step's
@@ -672,14 +632,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._tree_store: torch.Tensor | None = None
         self._tree_step_attn_metadata: Any = None
         self._tree_valid = np.zeros(self.max_num_reqs, dtype=bool)
-        # Persistent CUDA-graph aux pools for the FA4 tree mask (ancestor
-        # words ``[max_num_reqs, max_tree_budget]`` int64 and per-request
-        # anchor-length ``[max_num_reqs]`` int32). The captured tree-verify
-        # graph reads these at fixed addresses, so each step's values are
-        # written in place (``fill_tree_mask_inputs``) between replays.
-        self._tree_mask_words: torch.Tensor | None = None
-        self._tree_mask_c: torch.Tensor | None = None
-        self._tree_mask_depths: torch.Tensor | None = None
         # Set by the kernel-warmup path (gpu/warmup.py) for the duration of its
         # mock prefill/decode steps: those schedule draft tokens without any
         # stashed tree, so tree guards that would otherwise fire on a real
@@ -1102,29 +1054,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def _check_tree_attention_support(self, draft_layers: set[str]) -> None:
         """Refuse tree verification when a target attention group could not
-        keep tree rows apart: its builder must build tree-correct metadata
-        (``supports_tree_verify``), or the runner must mask it (FlashAttention-4
-        / FlexAttention). Stateful mixers commit through
-        ``TreeRecurrentLayers`` instead."""
+        keep tree rows apart: its builder must declare it can build
+        tree-correct metadata (``supports_tree_verify``). Stateful mixers
+        commit through ``TreeRecurrentLayers`` instead."""
         spec = getattr(self, "speculative_config", None)
         if spec is None or not getattr(spec, "use_tree", lambda: False)():
             return
-        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
-        from vllm.v1.attention.backends.flex_attention import FlexAttentionBackend
         from vllm.v1.kv_cache_interface import MambaSpec
 
-        masked = {FlashAttentionBackend.get_name(), FlexAttentionBackend.get_name()}
         unsupported = sorted(
             {
                 group.backend.get_name()
                 for groups in self.attn_groups
                 for group in groups
                 if not set(group.layer_names) <= draft_layers
-                and group.backend.get_name() not in masked
                 and not isinstance(group.kv_cache_spec, MambaSpec)
-                and not getattr(
-                    group.backend.get_builder_cls(), "supports_tree_verify", False
-                )
+                and not group.backend.get_builder_cls().supports_tree_verify
             }
         )
         if unsupported:
@@ -1614,91 +1559,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.cudagraph_manager.needs_capture()
         )
 
-    @torch.inference_mode()
-    def _make_tree_capture_mask_attach(self) -> Callable[[dict[str, Any]], None]:
-        """Return a hook attaching the FA4 tree mask to captured metadata.
-
-        The static tree path captures its ``1 + B`` uniform tree-verify decode
-        through the V2 uniform FULL-graph machinery. The tree ``mask_mod`` and
-        its aux pools are data-dependent per step, so capture bakes the
-        ``mask_mod`` closure plus the persistent aux buffer addresses into the
-        graph and refreshes the buffer contents before each replay (see
-        ``_stage_tree_fa4_mask``). The returned closure runs per captured
-        descriptor, attaching the mask to that descriptor's freshly built
-        metadata.
-        """
-        spec = self.speculative_config
-        assert spec is not None
-        if spec.tree_attention_backend != "fa4":
-            raise RuntimeError(
-                "tree CUDA-graph capture of the tree-verify decode currently "
-                f"supports tree_attention_backend='fa4' only, got "
-                f"'{spec.tree_attention_backend}'. Run tree verification with "
-                "'fa4' (the default) under cudagraph mode, or keep flex eager "
-                "(-cc.cudagraph_mode=none)."
-            )
-        mode = self.compilation_config.cudagraph_mode
-        if mode is None or not mode.has_full_cudagraphs():
-            # tree-verify capture is the FULL uniform 1+B decode graph
-            # only; a mode without FULL (e.g. PIECEWISE-only) can never serve
-            # it, and baking the mask into PIECEWISE descriptors is unsafe
-            # (wrong q layout for mixed batches). Fail closed rather than
-            # capture graphs that would be replayed without the mask.
-            raise RuntimeError(
-                "tree CUDA-graph capture requires a cudagraph mode with FULL "
-                "decode graphs (FULL / FULL_DECODE_ONLY / FULL_AND_PIECEWISE), "
-                f"got cudagraph_mode={mode}. Run tree verification with a FULL-capable "
-                "cudagraph mode or cudagraph_mode=none (eager)."
-            )
-        width = spec.max_tree_budget
-        self._ensure_tree_mask_buffers(width)
-        # Pre-fill the pools so the captured descriptor sees a valid (treeless)
-        # mask; real steps refresh them before replay.
-        assert self._tree_mask_words is not None
-        assert self._tree_mask_c is not None
-        assert self._tree_mask_depths is not None
-        self._tree_mask_words.zero_()
-        self._tree_mask_c.zero_()
-        self._tree_mask_depths.zero_()
-        # The window is a fixed engine-run property (kv cache group spec), so
-        # bake the per-layer window map into the captured attach hook.
-        window_layer = self._tree_window(self._fa4_tree_verify_layer_names())
-
-        def attach(attn_metadata: dict[str, Any] | None) -> None:
-            # The pools are sized max_num_reqs; a captured descriptor uses at
-            # most that many (padded) requests, so hand the full pools over.
-            self._attach_fa4_tree_mask_impl(
-                attn_metadata,
-                self.max_num_reqs,
-                self._tree_mask_c,
-                self._tree_mask_words,
-                width,
-                window_layer,
-                self._tree_mask_depths,
-            )
-
-        return attach
-
-    def _tree_force_eager(self, uniform_tok_count: int | None) -> bool:
-        """Whether a scheduled batch must run eager under tree CUDA graphs.
-
-        Tree verify captures and replays the target tree-verify decode only as a FULL
-        uniform ``(num_reqs, 1 + B)`` graph: the tree mask is baked into FULL
-        captures, whose q_idx layout is that verify block alone. Any other
-        batch shape (a co-scheduled prefill chunk, a treeless decode) must not
-        replay a FULL graph. PIECEWISE graphs are fine: attention runs outside
-        the captured pieces with this step's metadata and attached tree mask,
-        so only a cudagraph mode that serves mixed batches with FULL graphs
-        forces those batches eager.
-        """
-        if self.speculative_config is None or not self.speculative_config.use_tree():
-            return False
-        mixed_mode = self.compilation_config.cudagraph_mode.mixed_mode()
-        return (
-            uniform_tok_count not in self._decode_query_lens
-            and mixed_mode == CUDAGraphMode.FULL
-        )
-
     def _tree_trim_verify_width(
         self, scheduler_output: SchedulerOutput
     ) -> SchedulerOutput:
@@ -1885,16 +1745,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.model_state.encoder_runner.has_cudagraph()
         )
         capture_decoder = self.cudagraph_manager.needs_capture()
-        tree_capture_mask_attach: Callable[[dict[str, Any]], None] | None = None
-        spec = getattr(self, "speculative_config", None)
-        if capture_decoder and spec is not None and spec.use_tree():
-            # Tree verify captures its uniform 1+B target tree-verify decode through
-            # the V2 uniform FULL-graph machinery, with the FA4 tree mask
-            # baked into the captured metadata (see
-            # _make_tree_capture_mask_attach). Configs the capture cannot yet
-            # support (flex, or a cudagraph mode without FULL) fail closed
-            # here rather than replaying the tree batch with the wrong mask.
-            tree_capture_mask_attach = self._make_tree_capture_mask_attach()
         if not capture_encoder and not capture_decoder:
             logger.warning(
                 "Skipping encoder and decoder CUDA graph capture. To enable "
@@ -1932,7 +1782,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
-                        tree_mask_attach=tree_capture_mask_attach,
                         tree_verify=getattr(self, "_tree_ctx", None),
                     )
                     self.model_state.capture_inner_cudagraphs(
@@ -2328,13 +2177,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 if tree_batch is not None:
                     trees = tree_batch.drafts
-        use_trees = tree_batch is not None
-
-        # flex/fa4 verify: stage the per-request tree mask inputs (context
-        # length C per request, ancestor-or-self words) so execute_model can
-        # attach them to the Flex/FA4 metadata after prepare_attn.
-        self._stage_tree_flex_mask(use_trees, trees, num_reqs, idx_mapping, tree_batch)
-        self._stage_tree_fa4_mask(use_trees, trees, num_reqs, idx_mapping, tree_batch)
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
@@ -2524,203 +2366,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
         return input_batch
 
-    def _stage_tree_flex_mask(
-        self,
-        use_trees: bool,
-        trees: "list[TreeDraft | None] | None",
-        num_reqs: int,
-        idx_mapping: torch.Tensor,
-        tree_batch: "TreeBatch | None" = None,
-    ) -> None:
-        """Stage the flex-tree per-request mask inputs, or clear them.
-
-        Only active on tree batches with ``tree_attention_backend ==
-        "flex"``; and attaches the tree mask in ``execute_model``. For every
-        other batch the pending field is cleared so no stale mask leaks into a
-        later step. Writes into the same persistent pools the FA4 path uses,
-        so the flex mask mod captures stable addresses across steps (torch
-        compile guards on the captured tensors' identity and shape, so a fresh
-        allocation per step forces a recompile per step).
-        """
-        spec = self.speculative_config
-        self._pending_tree_flex_mask = None
-        if not (
-            use_trees and spec is not None and spec.tree_attention_backend == "flex"
-        ):
-            return
-        from vllm.v1.worker.gpu.spec_decode.tree.attention import (
-            fill_tree_mask_inputs,
-            fill_tree_mask_inputs_batched,
-        )
-
-        width = spec.max_tree_budget
-        self._ensure_tree_mask_buffers(width)
-        assert self._tree_mask_words is not None
-        assert self._tree_mask_c is not None
-        assert self._tree_mask_depths is not None
-        if tree_batch is not None:
-            fill_tree_mask_inputs_batched(
-                self._tree_mask_words,
-                self._tree_mask_c,
-                self._tree_mask_depths,
-                tree_batch,
-                self.req_states.num_computed_tokens.gpu,
-                idx_mapping,
-            )
-        else:
-            fill_tree_mask_inputs(
-                self._tree_mask_words,
-                self._tree_mask_c,
-                trees,
-                num_reqs,
-                width,
-                self.req_states.num_computed_tokens.gpu[idx_mapping],
-                depths_out=self._tree_mask_depths,
-            )
-        # Per-layer sliding windows (positional-window term of the attached
-        # flex mask) and the per-request node depths backing it.
-        window_map = self._tree_window(self._tree_verify_layer_names())
-        self._pending_tree_flex_mask = (
-            num_reqs,
-            self._tree_mask_c,
-            self._tree_mask_words,
-            width,
-            window_map,
-            self._tree_mask_depths,
-        )
-
-    def _tree_verify_layer_names(self) -> set[str]:
-        """Layer names whose group runs the tree verify block.
-
-        These are the target model's FlexAttention full-attention layers
-        (the layers the selector forced to Flex under
-        ``tree_attention_backend == "flex"``). A Flex metadata from any other
-        group (a Flex drafter or a prefill/encoder group) shares no logical
-        slot space with the tree block and must never receive the tree mask.
-        """
-        from vllm.v1.attention.backends.flex_attention import (
-            FlexAttentionBackend,
-        )
-
-        flex_name = FlexAttentionBackend.get_name()
-        names: set[str] = set()
-        for groups in self.attn_groups:
-            for group in groups:
-                if group.backend.get_name() == flex_name:
-                    names.update(group.layer_names)
-        return names
-
-    def _attach_tree_flex_mask(self, attn_metadata: dict[str, Any] | None) -> None:
-        """Attach the staged tree mask to the Flex verify metadata."""
-        pending = self._pending_tree_flex_mask
-        self._pending_tree_flex_mask = None
-        if pending is None or attn_metadata is None:
-            return
-        from vllm.v1.attention.backends.flex_attention import (
-            FlexAttentionMetadata,
-        )
-        from vllm.v1.worker.gpu.spec_decode.tree.attention import (
-            attach_tree_flex_mask,
-        )
-
-        num_reqs, c_per_req, words, b, window_map, depths = pending
-        # Only the target verify group(s) (see _tree_verify_layer_names) carry
-        # the tree block; a second Flex group's metadata must stay untouched.
-        target_layers = self._tree_verify_layer_names()
-        attached = False
-        seen_metadata: set[int] = set()
-        for layer_name, metadata in attn_metadata.items():
-            if layer_name not in target_layers or not isinstance(
-                metadata, FlexAttentionMetadata
-            ):
-                continue
-            if id(metadata) in seen_metadata:
-                continue
-            seen_metadata.add(id(metadata))
-            window = window_map.get(layer_name)
-            mask_mod, hint = self._tree_flex_mask_mod(
-                b, window, c_per_req, words, depths, metadata
-            )
-            attach_tree_flex_mask(
-                metadata,
-                num_reqs,
-                c_per_req,
-                words,
-                b,
-                window=window,
-                depths=depths,
-                mask_mod=mask_mod,
-                hint=hint,
-            )
-            attached = True
-        if not attached:
-            raise ValueError(
-                "tree_attention_backend='flex' requires running the tree verify "
-                "verify forward on the FlexAttention backend, but no "
-                "FlexAttentionMetadata was produced. Select FlexAttention "
-                "for the target (or set tree_attention_backend='fa4')."
-            )
-
-    def _tree_flex_mask_mod(
-        self,
-        b: int,
-        window: int | None,
-        c_per_req: torch.Tensor,
-        words: torch.Tensor,
-        depths: torch.Tensor,
-        metadata: "FlexAttentionMetadata",
-    ) -> "tuple[Callable, BlockSparsityHint]":
-        """Cached tree flex ``mask_mod`` for one (budget, window) pair.
-
-        The mask mod closes over the persistent mask pools and the metadata's
-        persistent doc_ids, whose addresses stay fixed across steps (only the
-        contents change, via ``fill_tree_mask_inputs``). torch compile guards
-        on the captured tensors' identity and shape, so a per-step closure
-        over fresh tensors forces a recompile every step; caching the closure
-        per (budget, window) keeps both stable.
-        """
-        key = (b, window, id(metadata.persistent_doc_ids))
-        cached = self._tree_flex_masks.get(key)
-        if cached is not None:
-            return cached
-        from vllm.v1.worker.gpu.spec_decode.tree.attention import (
-            build_flex_tree_mask,
-        )
-
-        mask_mod, hint = build_flex_tree_mask(
-            self.max_num_reqs,
-            c_per_req,
-            words,
-            b,
-            metadata.persistent_doc_ids,
-            window=window,
-            depths=depths,
-        )
-        self._tree_flex_masks[key] = (mask_mod, hint)
-        return mask_mod, hint
-
-    def _ensure_tree_mask_buffers(self, width: int) -> None:
-        """Allocate the persistent FA4 tree-mask aux pools (once).
-
-        ``width`` is the target attention mask arena width (``max_tree_budget``).
-        The buffers stay fixed-address across steps so the captured tree-verify
-        graph can read their refreshed contents at replay. The node-depth pool
-        lazily backs the windowed FA4 mask's positional-window aux; it is still
-        allocated for every run so the aux-array addresses a captured windowed
-        graph bakes stay stable.
-        """
-        if self._tree_mask_words is not None:
-            return
-        self._tree_mask_words = torch.zeros(
-            self.max_num_reqs, width, dtype=torch.long, device=self.device
-        )
-        self._tree_mask_c = torch.zeros(
-            self.max_num_reqs, dtype=torch.int32, device=self.device
-        )
-        self._tree_mask_depths = torch.zeros(
-            self.max_num_reqs, width, dtype=torch.int32, device=self.device
-        )
-
     def _store_trees(self, input_batch: InputBatch, tree_packed: torch.Tensor) -> None:
         """Keep this step's drafted trees on device, per request state."""
         if self._tree_store is None:
@@ -2773,258 +2418,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return TreeBatch.from_store(
             self._tree_store, idx_mapping, num_draft_tokens_per_req
         )
-
-    def _stage_tree_fa4_mask(
-        self,
-        use_trees: bool,
-        trees: "list[TreeDraft | None] | None",
-        num_reqs: int,
-        idx_mapping: torch.Tensor,
-        tree_batch: "TreeBatch | None" = None,
-    ) -> None:
-        """Stage the fa4-tree per-request mask inputs, or clear them.
-
-        Only active on tree batches with ``tree_attention_backend ==
-        "fa4"`` (the default); attaches the FA4 CuTE-DSL mask ``mask_mod`` in
-        ``execute_model``. Writes into the persistent aux pools so the values
-        are visible to the captured tree graph at replay. For every other
-        batch the pending field is cleared so no stale mask leaks into a later
-        step.
-        """
-        spec = self.speculative_config
-        self._pending_tree_fa4_mask = None
-        if not (
-            use_trees and spec is not None and spec.tree_attention_backend == "fa4"
-        ):
-            return
-        from vllm.v1.worker.gpu.spec_decode.tree.attention import (
-            fill_tree_mask_inputs,
-            fill_tree_mask_inputs_batched,
-        )
-
-        width = spec.max_tree_budget
-        self._ensure_tree_mask_buffers(width)
-        assert self._tree_mask_words is not None
-        assert self._tree_mask_c is not None
-        assert self._tree_mask_depths is not None
-        if tree_batch is not None:
-            fill_tree_mask_inputs_batched(
-                self._tree_mask_words,
-                self._tree_mask_c,
-                self._tree_mask_depths,
-                tree_batch,
-                self.req_states.num_computed_tokens.gpu,
-                idx_mapping,
-            )
-        else:
-            fill_tree_mask_inputs(
-                self._tree_mask_words,
-                self._tree_mask_c,
-                trees,
-                num_reqs,
-                width,
-                self.req_states.num_computed_tokens.gpu[idx_mapping],
-                depths_out=self._tree_mask_depths,
-            )
-        # The whole persistent pool is handed to build_fa4_tree_mask (its
-        # asserts accept >= num_reqs rows); only rows < num_reqs hold live
-        # data. The same pool addresses are baked into the captured graph.
-        # Depths are always staged (even for a window-less target the windowed
-        # mask simply ignores them) so a captured descriptor's aux signature is
-        # stable across replays.
-        self._pending_tree_fa4_mask = (
-            num_reqs,
-            self._tree_mask_c,
-            self._tree_mask_words,
-            spec.max_tree_budget,
-            self._tree_window(self._fa4_tree_verify_layer_names()),
-            self._tree_mask_depths,
-        )
-
-    def _tree_window(self, target_layers: set[str]) -> dict[str, int | None]:
-        """Per-layer sliding window for the tree-verify layers.
-
-        Maps each tree-verify layer name to its KV cache group's sliding window
-        (``kv_cache_spec.sliding_window``), the same source the FA4 impl would
-        otherwise apply as ``window_size``, so the tree mask's positional
-        window term matches the non-spec windowed target exactly. Layers with
-        no KV cache group (or none listed) map to ``None`` (no window). The
-        tree mask is attached per metadata, and a single KV cache group holds
-        one merged window (``FullAttentionSpec.merge`` rejects mixed sizes), so
-        each layer's window is well-defined; the runner's attach builds the
-        mask per distinct window among the tree layers.
-        """
-        kv_cache_config = getattr(self, "kv_cache_config", None)
-        groups = (
-            list(kv_cache_config.kv_cache_groups) if kv_cache_config is not None else []
-        )
-        windows: dict[str, int | None] = {}
-        for layer in sorted(target_layers):
-            window = None
-            for group in groups:
-                layer_names = getattr(group, "layer_names", None) or []
-                if layer in layer_names:
-                    spec = getattr(group, "kv_cache_spec", None)
-                    window = getattr(spec, "sliding_window", None) if spec else None
-                    break
-            windows[layer] = window
-        return windows
-
-    def _fa4_tree_verify_layer_names(self) -> set[str]:
-        """Layer names whose group runs the tree verify block on FA4.
-
-        These are the target model's FlashAttention full-attention layers (the
-        tree verify vehicle under ``tree_attention_backend == "fa4"``). A
-        metadata from any other group (a drafter or a prefill/encoder group,
-        running in its own speculator) shares no logical slot space with the
-        tree block and must never receive the tree mask.
-        """
-        from vllm.v1.attention.backends.flash_attn import (
-            FlashAttentionBackend,
-        )
-
-        flash_name = FlashAttentionBackend.get_name()
-        names: set[str] = set()
-        for groups in self.attn_groups:
-            for group in groups:
-                if group.backend.get_name() == flash_name:
-                    names.update(group.layer_names)
-        return names
-
-    def _has_masked_tree_groups(self) -> bool:
-        """Whether an attention group runs on a backend the runner masks for
-        tree verification (FlashAttention / FlexAttention)."""
-        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
-        from vllm.v1.attention.backends.flex_attention import FlexAttentionBackend
-
-        masked = {FlashAttentionBackend.get_name(), FlexAttentionBackend.get_name()}
-        return any(
-            group.backend.get_name() in masked
-            for groups in self.attn_groups
-            for group in groups
-        )
-
-    def _fa4_tree_page_sizes(self, target_layers: set[str]) -> bool:
-        """Whether a KV cache group backs at least one tree-verify layer.
-
-        The FA4 paged ``mask_mod``'s ``kv_idx`` is the absolute logical
-        block-slot (fork fix threads the page table into ``compute_fastdiv_
-        mods``, mirroring sm100; see task 14 fix report), which requires the
-        tree group's page size to be determinable at attach.
-        """
-        if getattr(self, "kv_cache_config", None) is None:
-            return False
-        for group in self.kv_cache_config.kv_cache_groups:
-            layer_names = getattr(group, "layer_names", None)
-            if layer_names and any(layer in target_layers for layer in layer_names):
-                return True
-        return False
-
-    def _attach_tree_fa4_mask(self, attn_metadata: dict[str, Any] | None) -> None:
-        """Attach the staged fa4 tree mask to the FA4 verify metadata."""
-        pending = self._pending_tree_fa4_mask
-        self._pending_tree_fa4_mask = None
-        if pending is None:
-            return
-        num_reqs, c_per_req, words, b, window_layer, depths = pending
-        self._attach_fa4_tree_mask_impl(
-            attn_metadata, num_reqs, c_per_req, words, b, window_layer, depths
-        )
-
-    def _attach_fa4_tree_mask_impl(
-        self,
-        attn_metadata: dict[str, Any] | None,
-        num_reqs: int,
-        c_per_req: torch.Tensor,
-        words: torch.Tensor,
-        b: int,
-        window_layer: dict[str, int | None] | None = None,
-        depths: torch.Tensor | None = None,
-    ) -> None:
-        """Attach the FA4 tree ``mask_mod`` + aux to the target verify layers.
-
-        Shared by the per-step path (fresh metadata over ''_pending_tree_fa4__
-        mask'') and by CUDA-graph capture (the captured metadata over the
-        persistent aux pools), so both bake the same mask semantics.
-
-        The mask is built per distinct sliding window among the target layers:
-        a windowed layer gets the positional-window-composed mask (see
-        ``build_fa4_tree_mask``) and a window-less layer the plain tree mask,
-        so the tree verify no longer widens windowed layers to full context.
-        """
-        if attn_metadata is None:
-            # A staged tree mask must never silently vanish: no attention
-            # metadata produced on a fa4-tree batch is a hard failure.
-            raise RuntimeError(
-                "a staged fa4 tree mask was dropped because no attention "
-                "metadata was produced this step; refusing to run the verify "
-                "forward without the tree mask."
-            )
-        from vllm.v1.attention.backends.flash_attn import (
-            FlashAttentionMetadata,
-        )
-        from vllm.v1.worker.gpu.spec_decode.tree.attention import (
-            build_fa4_tree_mask,
-        )
-
-        # Only the target verify group(s) (see _fa4_tree_verify_layer_names)
-        # carry the tree block; a second FA group's metadata stays untouched.
-        target_layers = self._fa4_tree_verify_layer_names()
-        if not target_layers and not self._has_masked_tree_groups():
-            # No FlashAttention / FlexAttention layer: every group verifies
-            # trees through its own metadata (_check_tree_attention_support).
-            return
-        if target_layers and not self._fa4_tree_page_sizes(target_layers):
-            # The FA4 paged mask_mod's kv_idx is the absolute logical
-            # block-slot only when its page size is known (the fastdiv divisor
-            # is page_size * pages_per_seq, see the task 14 fix). Never attach
-            # with an undeterminable page size.
-            raise RuntimeError(
-                "cannot determine the KV page size for the tree-verify "
-                "FA4 mask; refusing to attach without it. Ensure the tree verify "
-                "target's FlashAttention KV cache group is present in "
-                "kv_cache_config (or set tree_attention_backend='flex')."
-            )
-        if window_layer is None:
-            window_layer = {layer: None for layer in target_layers}
-        if depths is None:
-            depths = getattr(self, "_tree_mask_depths", None)
-
-        masks: dict[int | None, tuple[Any, list[torch.Tensor]]] = {}
-
-        def mask_for(window: int | None):
-            if window not in masks:
-                masks[window] = build_fa4_tree_mask(
-                    num_reqs, c_per_req, words, b, window=window, depths=depths
-                )
-            return masks[window]
-
-        attached = False
-        seen_metadata: set[int] = set()
-        for layer_name, metadata in attn_metadata.items():
-            if layer_name not in target_layers or not isinstance(
-                metadata, FlashAttentionMetadata
-            ):
-                continue
-            if id(metadata) in seen_metadata:
-                continue
-            seen_metadata.add(id(metadata))
-            if metadata.tree_mask is not None:
-                # FA2/FA3: the builder already split the verify.
-                attached = True
-                continue
-            mask_mod, aux = mask_for(window_layer.get(layer_name))
-            metadata.tree_mask_mod = mask_mod
-            metadata.tree_aux_tensors = aux
-            attached = True
-        if not attached:
-            raise ValueError(
-                "tree_attention_backend='fa4' requires running the tree verify "
-                "verify forward on the FlashAttention-4 backend, but no "
-                "FlashAttentionMetadata carrying FA4 was produced. Select "
-                "FlashAttention for the target (or set "
-                "tree_attention_backend='flex')."
-            )
 
     def prepare_attn(
         self, input_batch: InputBatch
@@ -3706,12 +3099,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
-        # tree runs its tree-verify decode on the FULL uniform 1+B graph only;
-        # a non-uniform (mixed/prefill) batch must run eager rather than
-        # dispatch to a PIECEWISE graph, whose query layout is not the verify
-        # block the tree mask is defined for.
-        force_eager = self._tree_force_eager(uniform_tok_count)
-
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -3720,7 +3107,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled or force_eager,
+            need_eager=is_profile or skip_compiled,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -3858,9 +3245,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
-
-        self._attach_tree_flex_mask(attn_metadata)
-        self._attach_tree_fa4_mask(attn_metadata)
 
         input_ids = input_batch.input_ids
         inputs_embeds = None

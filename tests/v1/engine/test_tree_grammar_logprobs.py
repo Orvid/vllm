@@ -85,7 +85,6 @@ def _run_engine(prompts, sampling_params, method=None):
             "model": _DRAFT,
             "num_speculative_tokens": _NUM_SPEC,
             "tree_selection": "df2t",
-            "tree_attention_backend": "flex",
         }
     llm = LLM(
         model=_TARGET,

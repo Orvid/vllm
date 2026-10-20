@@ -4,7 +4,6 @@
 
 import copy
 import functools
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -194,14 +193,6 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             q_stages = WarmupChoices(1)
             single_batches = WarmupChoices(False)
             split_counts = WarmupChoices(1, 32, 64, 128, 256)
-        elif major == 12:
-            # SM120 (consumer Blackwell) FA4 runs decode (q_stage=1) and
-            # extend (q_stage=2) through the CpAsync SM80-base forward kernel;
-            # warm the paged causal/window variants at num_splits=1 (SplitKV
-            # is not used on SM120 in vLLM).
-            q_stages = WarmupChoices(1, 2)
-            single_batches = WarmupChoices(True, False)
-            split_counts = WarmupChoices(1)
         else:
             return []
 
@@ -574,15 +565,6 @@ class FlashAttentionMetadata:
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
 
-    # tree-verify mask on FA4.  The runner attaches the CuTE-DSL mask_mod
-    # and its aux tensors (ancestor words + per-request C offsets) on tree
-    # verify batches when ``tree_attention_backend == "fa4"``;
-    # ``FlashAttentionImpl.forward`` picks them up and applies them exactly
-    # like the mm-prefix / R-SWA mask mods (causal + window are suppressed
-    # because the tree mask encodes them fully).
-    tree_mask_mod: Callable | None = None
-    tree_aux_tensors: list[torch.Tensor] | None = None
-
     # tree verify (FA2/FA3): no mask hook, so each tree request's verify is
     # split (see ``vllm.v1.attention.ops.tree_attention``). ``tree_mask`` and
     # ``tree_width`` come from the ``TreeVerifyContext``; ``tree_context_lens``
@@ -593,36 +575,6 @@ class FlashAttentionMetadata:
     tree_width: torch.Tensor | None = None
     tree_context_lens: torch.Tensor | None = None
     tree_needs_causal: bool = False
-
-
-def _tree_mask_composition_guard(attn_metadata: FlashAttentionMetadata) -> None:
-    """Fail closed when the FA4 commit kernel would drop the tree mask.
-
-    The commit kernel dispatches ``mask_mod = rswa_mask_mod_fn or mm_mask_mod
-    or tree_mask_mod``, so on an R-SWA or mm-prefix (prefix-LM) layer the
-    tree mask comes *last* and would be silently dropped while causal is
-    already False -- tree siblings would attend each other. tree verification does not
-    support composing the tree mask with the R-SWA or mm-prefix mask, so raise
-    loudly instead of running a verify forward without the tree mask. This is a
-    fail-closed backstop to the config-time rejection (``_validate_tree_
-    attention``).
-    """
-    if getattr(attn_metadata, "tree_mask_mod", None) is None:
-        return
-    if getattr(attn_metadata, "rswa_prefix_lens", None) is not None:
-        raise RuntimeError(
-            "tree verify is not supported on an R-SWA layer: the FA4 "
-            "kernel dispatches the R-SWA mask before the tree mask, so the "
-            "tree mask would be silently dropped while causal is already "
-            "False. Disable R-SWA (rswa_window) for the tree-verified target."
-        )
-    if getattr(attn_metadata, "mm_prefix_query_range_tensor", None) is not None:
-        raise RuntimeError(
-            "tree verify is not supported on an mm-prefix (prefix-LM) "
-            "layer: the FA4 kernel dispatches the mm-prefix mask before the "
-            "tree mask, so the tree mask would be silently dropped. Disable "
-            "mm-prefix attention for the tree-verified target."
-        )
 
 
 def _get_sliding_window_configs(
@@ -682,8 +634,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         else AttentionCGSupport.UNIFORM_BATCH
     )
     supports_update_block_table: bool = True
-    # FA4 verifies trees through the runner's mask_mod, FA2/FA3 split them.
-    supports_tree_verify = True
+    # FA2/FA3 split the tree verify; FA4 has no tree mask vehicle in this
+    # series, so a tree run on FA4 fails closed at the runner's support check.
+    supports_tree_verify = get_flash_attn_version() in (2, 3)
 
     @classmethod
     def get_cudagraph_support(
@@ -1313,21 +1266,6 @@ class FlashAttentionImpl(AttentionImpl):
             # Profiling run.
             return output.fill_(0)
 
-        # Fail closed: a staged tree mask can only run on FA4. Under
-        # tree+fa4 the selection already resolves FA4 (fa_utils), but a
-        # silent downgrade (e.g. a head-dim fallback) must never drop the
-        # per-query tree mask and run plain causal attention.
-        if (
-            getattr(attn_metadata, "tree_mask_mod", None) is not None
-            and self.vllm_flash_attn_version != 4
-        ):
-            raise RuntimeError(
-                "tree-verify mask requires FlashAttention-4, but the "
-                f"resolved FA version is {self.vllm_flash_attn_version}. "
-                "Use tree_attention_backend='fa4' (default) with FA4 enabled, "
-                "or tree_attention_backend='flex'."
-            )
-
         attn_type = self.attn_type
 
         # IMPORTANT!
@@ -1495,21 +1433,6 @@ class FlashAttentionImpl(AttentionImpl):
                 # mask_mod fully expresses R-SWA; disable FA's own window.
                 sliding_window_size = None
 
-            # tree verify (FA4): the CuTE-DSL mask_mod encodes the
-            # ancestor-or-self tree mask (context + anchor + reachable
-            # nodes) plus the positional sliding-window term for windowed
-            # targets, which supersedes FA's causal and window handling.
-            tree_mask_mod = attn_metadata.tree_mask_mod
-            tree_aux = attn_metadata.tree_aux_tensors
-            if tree_mask_mod is not None:
-                # Fail closed (backstop to the config-time validation):
-                # the commit kernel puts the tree mask LAST, so an R-SWA or
-                # mm-prefix layer would silently drop it while causal is
-                # already False.
-                _tree_mask_composition_guard(attn_metadata)
-                causal = False
-                sliding_window_size = None
-
             dynamic_causal = None
             if isinstance(causal, torch.Tensor):
                 if self.vllm_flash_attn_version != 4:
@@ -1555,8 +1478,8 @@ class FlashAttentionImpl(AttentionImpl):
                 dynamic_causal=dynamic_causal,
                 num_splits=num_splits,
                 s_aux=self.sinks,
-                mask_mod=rswa_mask_mod_fn or mm_mask_mod or tree_mask_mod,
-                aux_tensors=rswa_aux or mm_aux or tree_aux,
+                mask_mod=rswa_mask_mod_fn or mm_mask_mod,
+                aux_tensors=rswa_aux or mm_aux,
             )
             return output
 

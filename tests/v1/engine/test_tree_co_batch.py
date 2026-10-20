@@ -5,18 +5,17 @@ co-scheduled with a tree decode verifies its first token instead of asserting.
 
 Before the mask-scoping fix, a C == 0 request (a fresh prompt prefilling in
 the same batch as a tree-verify decode) tripped the pre-existing
-``C > 0`` guard in ``_stage_tree_fa4_mask``/``_stage_tree_flex_mask`` and
-crashed the worker. The fix scopes the tree mask per-request: a treeless
-request falls back to per-request causal attention over its own rows and draws
-its first token normally. This test drives the real sync engine at default
-batching (the two requests share the first step) for both tree attention
-vehicles.
+``C > 0`` guard in the tree-mask staging and crashed the worker. The fix
+scopes the tree mask per-request: a treeless request falls back to per-request
+causal attention over its own rows and draws its first token normally. This
+test drives the real sync engine at default batching (the two requests share
+the first step) for the tree attention vehicles.
 
 Exact T=0 token parity is only a valid oracle in fp32: in bf16 the target's
 own greedy walk flips on one-ulp logit ties with batch shape (even without
-speculative decoding). The flex vehicle therefore checks full parity against
-the plain target in fp32; FA4 has no fp32 path, so its test checks the first
-tokens, which is what the co-batch fix guards.
+speculative decoding). The default tree vehicle therefore checks full parity
+against the plain target in fp32; the bf16 test checks the first tokens, which
+is what the co-batch fix guards.
 """
 
 import gc
@@ -41,7 +40,7 @@ def _offline_models_present() -> bool:
 
 
 def _run_engine(
-    *, method: str | None, tree_attention_backend: str = "flex", dtype: str = "bfloat16"
+    *, method: str | None, dtype: str = "bfloat16"
 ) -> tuple[list[list[int]], list[dict[int, float]]]:
     from vllm import LLM, SamplingParams
 
@@ -53,8 +52,6 @@ def _run_engine(
             "num_speculative_tokens": 15,
             "tree_selection": "df2t",
         }
-        if method is not None:
-            speculative_config["tree_attention_backend"] = tree_attention_backend
     llm = LLM(
         model=_TARGET,
         speculative_config=speculative_config,
@@ -87,7 +84,7 @@ def test_df2t_co_batch_fresh_prefill_verifies_fa4() -> None:
     (default batching, fa4 vehicle) no longer asserts and both requests draw
     the greedy target's first token."""
     ref_ids, _ = _run_engine(method=None)
-    ids, _ = _run_engine(method="dflash", tree_attention_backend="flex")
+    ids, _ = _run_engine(method="dflash")
     assert [r[0] for r in ids] == [r[0] for r in ref_ids], (
         "the co-batched requests must verify their first token correctly "
         "(no assert, no mask-token garbage)"
@@ -97,11 +94,10 @@ def test_df2t_co_batch_fresh_prefill_verifies_fa4() -> None:
 @pytest.mark.skipif(
     not _offline_models_present(), reason="needs CUDA and a public model download"
 )
-def test_df2t_co_batch_fresh_prefill_lossless_flex_fp32() -> None:
-    """Same co-batch fresh-prefill scenario on the flex tree-verify vehicle in
-    fp32: both requests' T=0 output equals the plain target's greedy walk."""
+def test_df2t_co_batch_fresh_prefill_lossless_fp32() -> None:
+    """Same co-batch fresh-prefill scenario on the default tree-verify vehicle
+    in fp32: both requests' T=0 output equals the plain target's greedy
+    walk."""
     ref_ids, ref_probs = _run_engine(method=None, dtype="bfloat16")
-    ids, probs = _run_engine(
-        method="dflash", tree_attention_backend="flex", dtype="bfloat16"
-    )
+    ids, probs = _run_engine(method="dflash", dtype="bfloat16")
     assert_t0_parity(ids, ref_ids, probs, ref_probs, "co-batch parity")
