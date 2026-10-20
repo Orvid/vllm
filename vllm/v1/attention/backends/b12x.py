@@ -436,6 +436,14 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
                 f"{_B12X_SUPPORTED_PAGE_SIZES}, got "
                 f"{cache_config.block_size}."
             )
+        if (
+            spec_config is not None
+            and spec_config.use_tree()
+            and self.window_left >= 0
+        ):
+            check_tree_attention_layer(
+                (self.window_left, 0), None, windowed=False
+            )
 
         self.device = torch.device("cuda", torch.accelerator.current_device_index())
         self.dtype = model_config.dtype
@@ -1077,12 +1085,6 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
             page_table = page_table[:num_reqs]
             cache_seqlens = cache_seqlens[:num_reqs]
             cu_seqlens_q = cu_seqlens_q[: num_reqs + 1]
-        if attn_metadata.tree_bias is not None:
-            check_tree_attention_layer(
-                (self.window_left, 0) if self.window_left >= 0 else None,
-                None,
-                windowed=False,
-            )
         k_descale, v_descale = self._prepare_fp8_descales(
             layer,
             num_reqs,

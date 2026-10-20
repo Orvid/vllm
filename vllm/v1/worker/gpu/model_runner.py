@@ -308,36 +308,31 @@ def _tree_logprobs(
     if max_num_logprobs == NO_LOGPROBS:
         return None
     num_reqs = len(cu_np) - 1
-    flat_rows: list[int] = []
-    flat_tokens: list[int] = []
+    device = processed.device
+    ns = num_sampled[:num_reqs]
+    # One batched device gather instead of per-request/per-token host reads:
+    # emitted depth ``d`` of request ``r`` draws from the row of its accepted
+    # node's target row (``cu[r] + arena + 1``, or the anchor row 0).
+    depth = torch.arange(sampled.shape[1], device=device).expand(num_reqs, -1)
+    active = depth < ns[:, None]
+    total = int(ns.sum())
+    if total == 0:
+        return None
+    row_offset = torch.where(accepted_arenas >= 0, accepted_arenas + 1, 0)
+    row_idx = (
+        torch.tensor(cu_np[:num_reqs], dtype=torch.int64, device=device)[:, None]
+        + row_offset
+    )
+    draw_dist = processed[row_idx[active]]
+    flat_tokens_t = sampled[active]
+    ns_np = ns.cpu().numpy()
     cu = [0]
     for r in range(num_reqs):
-        ns = int(num_sampled[r].item())
-        base = int(cu_np[r])
-        acc_row = accepted_arenas[r].tolist()
-        for d in range(ns):
-            arena = acc_row[d]
-            flat_rows.append(base + (arena + 1 if arena >= 0 else 0))
-            flat_tokens.append(int(sampled[r, d].item()))
-        cu.append(cu[-1] + ns)
-    if not flat_rows:
-        return None
-
-    draw_dist = processed[
-        torch.tensor(flat_rows, dtype=torch.long, device=processed.device)
-    ]
-    flat_tokens_t = torch.tensor(
-        flat_tokens, dtype=torch.int64, device=processed.device
-    )
-    state_rows = [
-        int(state_idx_np[r])
-        for r in range(num_reqs)
-        for _ in range(int(num_sampled[r].item()))
-    ]
+        cu.append(cu[-1] + int(ns_np[r]))
     state_map = torch.tensor(
-        state_rows,
+        np.repeat(state_idx_np[:num_reqs], ns_np),
         dtype=torch.int32,
-        device=processed.device,
+        device=device,
     )
     return compute_topk_scores(
         draw_dist,
@@ -569,9 +564,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
         self.num_speculative_steps = vllm_config.num_speculative_tokens
-        # Draft tokens propagation - for spec-dec + struct outputs.
-        self.draft_tokens_handler = DraftTokensHandler(self.device)
-
         self.pcp_manager: pcp.PCPManager | None = None
 
         # Pooling models.
@@ -815,6 +807,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._tree_width_ctl = TreeWidthController(
                     ladder, self.max_num_reqs, self.device
                 )
+        # Whether the previous selection interval verified trees only (a pure
+        # tree decode step samples its width's cost).
+        self._tree_step_pure = False
         # Tree verification: the verify batch's per-row tree structure, and
         # the target's stateful mixers, which commit accepted paths themselves.
         self._tree_ctx: TreeVerifyContext | None = None
@@ -1595,7 +1590,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         else:
             # The previous step's interval ends here: it was a sample of its
             # width's cost if it verified trees only.
-            timed = getattr(self, "_tree_step_pure", False)
+            timed = self._tree_step_pure
             self._tree_step_pure = (
                 len(draft_tokens) == len(scheduler_output.num_scheduled_tokens)
                 and not scheduler_output.scheduled_new_reqs
@@ -3653,7 +3648,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._store_trees(input_batch, tree_packed)
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch,
-                self.req_states.draft_tokens[input_batch.idx_mapping],
+                self.req_states.draft_tokens[
+                    input_batch.idx_mapping, :num_spec_tokens
+                ],
                 tree_packed=(
                     tree_packed if input_batch.has_structured_output_reqs else None
                 ),

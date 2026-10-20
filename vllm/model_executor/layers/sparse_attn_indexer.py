@@ -894,6 +894,9 @@ def sparse_attn_indexer(
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
         if attn_metadata_narrowed.tree_scratch_ratio:
+            # The FP4 half of this incompatibility is rejected at construction
+            # (startup); the padded path depends on batch-shape divisibility,
+            # which is only known at forward time without a device sync.
             assert not needs_padded_path and not use_fp4_cache, (
                 "speculative tree rows need flattened FP8 indexer decode"
             )
@@ -1077,6 +1080,17 @@ class SparseAttnIndexer(CustomOp):
         self.dcp_world_size = parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
+        spec_config = vllm_config.speculative_config
+        if (
+            use_fp4_cache
+            and spec_config is not None
+            and spec_config.use_tree()
+            and self.compress_ratio in spec_config.tree_scratch_ratios
+        ):
+            raise ValueError(
+                "speculative tree rows need the flattened FP8 indexer decode, "
+                "which the FP4 KV cache does not provide."
+            )
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         self._cp_kv_cache_interleave_size: int | None = None
         if current_platform.is_cuda() and not has_deep_gemm():

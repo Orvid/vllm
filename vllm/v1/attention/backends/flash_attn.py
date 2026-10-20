@@ -754,6 +754,16 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
             kv_cache_spec.dcp_sharded
         )
+        if (
+            self.dcp_world_size > 1
+            and fa_version != 4
+            and spec_config is not None
+            and spec_config.use_tree()
+        ):
+            raise NotImplementedError(
+                "speculative tree verification on FA2/FA3 does not support "
+                "decode context parallelism."
+            )
 
         # Fused draft decode reuses the captured metadata object across draft
         # steps. For DCP, build-time host-side decisions such as
@@ -1044,11 +1054,6 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
         tree = common_attn_metadata.tree_verify
         if tree is not None and self._tree_context_lens is not None:
-            if self.dcp_world_size > 1:
-                raise NotImplementedError(
-                    "speculative tree verification on FA2/FA3 does not support "
-                    "decode context parallelism."
-                )
             attn_metadata.tree_mask = tree.row_mask
             attn_metadata.tree_width = tree.tree_width
             attn_metadata.tree_context_lens = tree_local_context_lens(

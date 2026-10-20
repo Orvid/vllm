@@ -1038,6 +1038,15 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        if (
+            self.use_pcp
+            and self.vllm_config.speculative_config is not None
+            and self.vllm_config.speculative_config.use_tree()
+        ):
+            raise NotImplementedError(
+                "speculative tree verification of compressed sparse-MLA KV "
+                "is not supported with prefill context parallelism."
+            )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1495,14 +1504,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
             if common_attn_metadata.tree_verify is not None:
-                assert self.pcp_world_size == 1
                 apply_tree_compressed_slots(
                     compressed_slot_mapping,
                     common_attn_metadata.tree_verify,
                     num_tokens,
                     common_attn_metadata.positions,
                     common_attn_metadata.token_to_req_indices(self.tree_token_to_req),
-                    indexer_block_table,
+                    block_table,
                     self.kv_cache_spec.num_states,
                     self.compress_ratio,
                     self.tree_max_nodes,
@@ -1859,7 +1867,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             attn_metadata.token_to_req = common_attn_metadata.token_to_req_indices(
                 self.tree_token_to_req
             )
-            attn_metadata.entry_block_table = indexer_block_table
+            attn_metadata.entry_block_table = block_table
 
         return attn_metadata
 

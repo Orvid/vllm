@@ -63,7 +63,6 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
         )
         tree = common_attn_metadata.tree_verify
         if tree is not None:
-            assert not attn_metadata.use_cascade
             attn_metadata.tree_mask = tree.row_mask
             attn_metadata.tree_pos_delta = tree.row_pos_delta
         return attn_metadata

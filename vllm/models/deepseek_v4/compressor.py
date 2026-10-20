@@ -255,6 +255,18 @@ class DeepseekCompressor(nn.Module):
             and spec_config.use_tree()
             and compress_ratio in spec_config.tree_scratch_ratios
         )
+        if (
+            self.tree_scratch
+            and self.head_dim == 512
+            and vllm_config.cache_config.cache_dtype != "fp8_ds_mla"
+        ):
+            # Tree rows pool their own paths into per-node scratch entries;
+            # the full-cache bf16/fp8 layout (head_dim 512) cannot hold them.
+            raise ValueError(
+                "speculative tree verification needs the fp8_ds_mla KV cache "
+                "layout for DeepSeek-V4 (head_dim 512), got "
+                f"cache_dtype={vllm_config.cache_config.cache_dtype}."
+            )
 
         # The head=512 cr>=128 no-overlap deep gather uses the two-stage
         # compressor, which needs an fp32 scratch [max_batched, 512] for
@@ -517,10 +529,6 @@ class DeepseekCompressor(nn.Module):
         if state_metadata.tree_verify is not None and self.tree_scratch:
             # Tree boundary rows pool their own paths (the pass above pooled
             # positions linearly) into their nodes' scratch entries.
-            assert not store_full_kv, (
-                "speculative tree verification needs the fp8_ds_mla KV cache "
-                "layout for DeepSeek-V4"
-            )
             tree_compress_norm_rope_store(
                 state_metadata.tree_verify,
                 num_actual,

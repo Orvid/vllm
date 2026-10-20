@@ -3161,6 +3161,11 @@ class VllmConfig:
                 "the tree mask would be silently dropped. Disable mm-prefix "
                 "attention for the tree-verified target."
             )
+        if self.parallel_config.use_ubatching:
+            raise ValueError(
+                "dual batch overlap (microbatching) is not supported with "
+                "speculative tree verification."
+            )
 
     def _validate_adaptive_verification(self) -> None:
         spec_config = self.speculative_config

@@ -63,7 +63,7 @@ def check_tree_attention_layer(
         raise NotImplementedError(
             "this attention backend cannot apply a sliding window to "
             "speculative tree rows (their window is keyed by position, not "
-            "slot); use FlashAttention-4, Triton or Flex attention."
+            "slot); use Triton or Flex attention."
         )
     if sliding_window[0] + 1 <= TREE_MASK_SPAN:
         raise NotImplementedError(
