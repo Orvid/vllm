@@ -578,6 +578,20 @@ def test_model_runner_df2t_tree_verify_output_contract():
     fake_self._tree_finish_verify = MethodType(
         GPUModelRunner._tree_finish_verify, fake_self
     )
+    # The compactor is built once from the profiling-time reservation in the
+    # real runner (which raises if compaction runs without one); build it
+    # the same way here.
+    
+    from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
+
+    fake_self._tree_compaction = TreeKVCompaction(
+        num_reqs,
+        fake_self._tree_chain_width(),
+        fake_self._kv_cache_views_by_name,
+        fake_self.kv_cache_config.kv_cache_groups,
+        device,
+        arena_span=fake_self.tree_verifier.accepted_arenas.shape[1] - 1,
+    )
 
     out = GPUModelRunner._tree_verify(fake_self, logits, ib)
     sampled, num_sampled = out.sampled_token_ids, out.num_sampled
@@ -694,6 +708,20 @@ def test_model_runner_df2t_tree_verify_mixed_batch():
     )
     fake_self._tree_finish_verify = MethodType(
         GPUModelRunner._tree_finish_verify, fake_self
+    )
+    # The compactor is built once from the profiling-time reservation in the
+    # real runner (which raises if compaction runs without one); build it
+    # the same way here.
+    
+    from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
+
+    fake_self._tree_compaction = TreeKVCompaction(
+        num_reqs,
+        fake_self._tree_chain_width(),
+        fake_self._kv_cache_views_by_name,
+        fake_self.kv_cache_config.kv_cache_groups,
+        device,
+        arena_span=fake_self.tree_verifier.accepted_arenas.shape[1] - 1,
     )
 
     out = GPUModelRunner._tree_verify(fake_self, logits, ib)
@@ -962,6 +990,20 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
     ib = _tree_compaction_ib(num_reqs, trees)
 
     fake_self._tree_chain_width = GPUModelRunner._tree_chain_width.__get__(fake_self)
+    # The compactor is built once from the profiling-time reservation in the
+    # real runner (which raises if compaction runs without one); build it
+    # the same way here.
+    
+    from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
+
+    fake_self._tree_compaction = TreeKVCompaction(
+        num_reqs,
+        fake_self._tree_chain_width(),
+        views_by_name,
+        groups,
+        device,
+        arena_span=accepted_arenas.shape[1] - 1,
+    )
     GPUModelRunner._compact_tree_accepted_kv(fake_self, ib)
 
     # Request 0 / group 0: node1 scatter 160 -> canonical 123 and node2 scatter
@@ -1034,6 +1076,19 @@ def test_model_runner_df2t_compaction_wiring_noop_cases():
         ib = _tree_compaction_ib(num_reqs, trees)
         fake_self._tree_chain_width = GPUModelRunner._tree_chain_width.__get__(
             fake_self
+        )
+        # The compactor is built once from the profiling-time reservation in
+        # the real runner; build it the same way here instead of relying on
+        # the runner's 
+        from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
+
+        fake_self._tree_compaction = TreeKVCompaction(
+            num_reqs,
+            fake_self._tree_chain_width(),
+            fake_self._kv_cache_views_by_name,
+            fake_self.kv_cache_config.kv_cache_groups,
+            device,
+            arena_span=verifier.accepted_arenas.shape[1] - 1,
         )
         GPUModelRunner._compact_tree_accepted_kv(fake_self, ib)
 

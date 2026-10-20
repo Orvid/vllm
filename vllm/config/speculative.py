@@ -20,8 +20,7 @@ from vllm.utils.hashing import safe_hash
 from vllm.utils.import_utils import LazyLoader, has_arctic_inference
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-# Minimum tree node budget when no asset-driven bound is configured (matches
-# ``tree.budget._DEFAULT_FLOOR`` so the config and the runtime agree).
+# Minimum tree node budget when no asset-driven bound is configured.
 _DEFAULT_FLOOR = 1
 
 if TYPE_CHECKING:
@@ -2030,25 +2029,30 @@ class SpeculativeConfig:
         )
 
     @property
-    def tree_decode_width(self) -> int:
-        """Tree uniform decode-graph width: ``1 + nodes_max``.
-
-        The target verify forward runs ``1 + nodes_max`` rows per tree request
-        (``nodes_max`` is the ``s``-scaled ``tree_budget`` clamped to
-        ``[floor, ceiling]``, never derived from ``num_speculative_tokens``).
-        0 for chain verification.
+    def tree_nodes_max(self) -> int:
+        """The tree node budget: the ``s``-scaled ``tree_budget`` clamped to
+        ``[floor, ceiling]`` (``tree_s`` is the operator compute scale; 1.0
+        reproduces ``tree_budget`` exactly). The single source for the verify
+        width, the decode shape and every allocation; 0 when trees are off.
         """
         if not self.use_tree():
             return 0
         budget = (
             self.tree_budget if self.tree_budget is not None else self.max_tree_budget
         )
-        # Mirrors ``budget.resolve_nodes_max`` (only the scalar knobs, no
-        # head); the worker's BudgetPolicy is the source for the runtime width.
-        nodes_max = max(
+        return max(
             _DEFAULT_FLOOR, min(self.nodes_ceiling, round(self.tree_s * budget))
         )
-        return 1 + nodes_max
+
+    @property
+    def tree_decode_width(self) -> int:
+        """Tree uniform decode-graph width: ``1 + tree_nodes_max``.
+
+        The target verify forward runs ``1 + nodes_max`` rows per tree
+        request, never derived from ``num_speculative_tokens``. 0 for chain
+        verification.
+        """
+        return 1 + self.tree_nodes_max if self.use_tree() else 0
 
     @property
     def tree_verify_width_ladder(self) -> list[int]:
@@ -2059,7 +2063,7 @@ class SpeculativeConfig:
         """
         if not self.use_tree():
             return []
-        nodes_max = self.tree_decode_width - 1
+        nodes_max = self.tree_nodes_max
         if not self.adaptive_tree_width:
             return [nodes_max]
         widths = self.tree_verify_widths

@@ -333,16 +333,6 @@ class KpoolTailBackend(DeepseekV32IndexerBackend):
 
 
 class DeepseekV4IndexerBackend(DeepseekV32IndexerBackend):
-    @classmethod
-    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
-        # ROCm and SM12x run adaptive verification through the per-token
-        # flattened indexer path, which derives row ownership from device
-        # decode lengths.
-        return (
-            _dsv4_flattens_device_query_lens()
-            or super().supports_device_cpu_query_lens_mismatch()
-        )
-
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_V4_INDEXER"
@@ -966,21 +956,6 @@ def _rocm_supports_flattened_device_query_lens(vllm_config: VllmConfig) -> bool:
     )
 
 
-def _dsv4_flattens_device_query_lens() -> bool:
-    return current_platform.is_rocm() or (
-        current_platform.is_cuda() and current_platform.is_device_capability_family(120)
-    )
-
-
-def _dsv4_supports_flattened_device_query_lens(vllm_config: VllmConfig) -> bool:
-    model_config = vllm_config.model_config
-    return (
-        _dsv4_flattens_device_query_lens()
-        and model_config is not None
-        and "DeepseekV4ForCausalLM" in model_config.architectures
-    )
-
-
 def _supports_native_decode(next_n: int) -> bool:
     """Whether decode can pass `next_n` Q rows per request to the kernel
     instead of flattening to one single-token row per query, which re-reads
@@ -1001,10 +976,7 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
     return not _supports_native_decode(next_n) or (
         speculative_config is not None
         and speculative_config.enable_adaptive_verification
-        and (
-            _supports_flattened_device_query_lens()
-            or _dsv4_supports_flattened_device_query_lens(vllm_config)
-        )
+        and _supports_flattened_device_query_lens()
     )
 
 

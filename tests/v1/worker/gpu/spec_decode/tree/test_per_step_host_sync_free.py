@@ -186,6 +186,20 @@ def _fake_runner(device, tree_verifier, batch_size, vocab):
     fake._tree_accept_depth_cap = MethodType(
         GPUModelRunner._tree_accept_depth_cap, fake
     )
+    # The compactor is built once from the profiling-time reservation in the
+    # real runner (which raises if compaction runs without one). Build it
+    # the same way here.
+    
+    from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
+
+    fake._tree_compaction = TreeKVCompaction(
+        batch_size,
+        fake._tree_chain_width(),
+        fake._kv_cache_views_by_name,
+        fake.kv_cache_config.kv_cache_groups,
+        device,
+        arena_span=tree_verifier.accepted_arenas.shape[1] - 1,
+    )
     return fake
 
 
@@ -304,10 +318,9 @@ def test_df2t_per_step_verify_path_is_host_sync_free(uniform):
     # Test-side reads after the counting region; requires a live verification.
     for r in range(num_reqs):
         assert int(out.num_sampled[r].item()) >= 1
-    # The accepted-KV compactor's device path actually ran under the counter
-    # (built by the fallback; not skipped for lack of KV views), so its
-    # host-sync-freeness is part of this contract.
-    assert getattr(fake, "_tree_compaction", None) is not None
+    # The accepted-KV compactor's device path actually ran under the counter,
+    # so its host-sync-freeness is part of this contract.
+    assert fake._tree_compaction is not None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

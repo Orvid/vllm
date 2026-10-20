@@ -18,7 +18,6 @@ from typing import Any
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.worker.gpu.spec_decode.tree.budget import BudgetPolicy
 from vllm.v1.worker.gpu.spec_decode.tree.selection import make_tree_selector
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
 
@@ -43,13 +42,12 @@ class TreeSpeculatorMixin:
             self.top_k = d.tree_candidate_top_k
         self.max_depth = d.max_tree_depth
         self.tree_budget = d.tree_budget
-        self.budget = BudgetPolicy.from_config(d)
         # ``num_speculative_tokens`` is the drafter depth (positions drafted per
         # step); the tree budget alone drives the verify width, decode shape
         # and reservation.
         self.tree_decode_width = d.tree_decode_width
         self.tree_lookahead = d.tree_lookahead
-        self.nodes_max = self.budget.resolve_nodes_max()
+        self.nodes_max = d.tree_nodes_max
         self._last_tree: TreeDraft | None = None
         # Row count the most recent tree build wrote into the selector's
         # persistent buffers (eager build or a replayed drafter graph), so a

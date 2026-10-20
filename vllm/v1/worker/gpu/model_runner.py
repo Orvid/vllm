@@ -184,7 +184,6 @@ from vllm.v1.worker.gpu.spec_decode.tree.adaptive_width import (
     build_cost_table,
     default_profile_request_counts,
 )
-from vllm.v1.worker.gpu.spec_decode.tree.budget import BudgetPolicy
 from vllm.v1.worker.gpu.spec_decode.tree.compaction import (
     TreeKVCompaction,
     tree_kv_segments,
@@ -221,9 +220,6 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
-
-# Intermediate-tensor key carrying expert-aware tree selection's MoE routes
-# between pipeline stages.
 
 
 def _tree_ensure_staged(
@@ -637,13 +633,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
             tree_nodes = 0
-            if (
-                self.speculative_config is not None
-                and self.speculative_config.use_tree()
-            ):
-                tree_nodes = BudgetPolicy.from_config(
-                    self.speculative_config
-                ).resolve_nodes_max()
+            spec = self.speculative_config
+            if spec is not None and spec.use_tree():
+                tree_nodes = spec.tree_nodes_max
             # Earlier stages build the same trees (packed rows) and compact
             # their own KV after each verify (accepted arenas).
             self.pp_handler = PPHandler(
@@ -821,7 +813,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.max_num_reqs,
                 spec.max_tree_depth,
                 self.device,
-                max_width=BudgetPolicy.from_config(spec).resolve_nodes_max(),
+                max_width=spec.tree_nodes_max,
             )
             draft_layers: set[str] = getattr(
                 self.speculator, "draft_attn_layer_names", set()
@@ -929,9 +921,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # possible accepted chain (min(nodes, depth)) plus the
                     # terminal draw, so the device loop never iterates past
                     # any tree's depth.
-                    nodes_max = BudgetPolicy.from_config(
-                        self.speculative_config
-                    ).resolve_nodes_max()
+                    nodes_max = self.speculative_config.tree_nodes_max
                     max_depth = self.speculative_config.max_tree_depth
                     assert max_depth is not None
                     self.tree_verifier = TreeVerifier(
@@ -2580,7 +2570,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if verifier is not None:
                 return verifier.accepted_arenas.shape[1] - 1
             return 1
-        nodes_max = BudgetPolicy.from_config(spec).resolve_nodes_max()
+        nodes_max = spec.tree_nodes_max
         return min(nodes_max, spec.max_tree_depth)
 
     def _reserve_tree_compaction(self) -> None:
@@ -2609,7 +2599,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         kv_cache_groups = get_kv_cache_groups(
             self.vllm_config, self.get_kv_cache_spec()
         )
-        nodes_max = BudgetPolicy.from_config(spec).resolve_nodes_max()
+        nodes_max = spec.tree_nodes_max
         layer_segments, scratch_ratios, _ = self._tree_compaction_layout()
         nbytes = TreeKVCompaction.reserved_bytes(
             max_num_reqs=self.max_num_reqs,
@@ -2655,7 +2645,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_cache_config.kv_cache_groups,
             self.device,
             storage=storage,
-            arena_span=BudgetPolicy.from_config(spec).resolve_nodes_max(),
+            arena_span=spec.tree_nodes_max,
             layer_segments=layer_segments,
             scratch_ratios=scratch_ratios,
             max_nodes=max_nodes,
@@ -2716,25 +2706,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         trees = input_batch.trees
         if not trees:
             return
-        compaction = getattr(self, "_tree_compaction", None)
+        compaction = self._tree_compaction
         if compaction is None:
-            # Defensive only: the real compactor is built inside
-            # ``initialize_kv_cache`` from the profiling-phase reservation. If
-            # a code path reached compaction without it, that is the exact OOM
-            # the reservation prevents.
-            compaction = TreeKVCompaction(
-                max(
-                    getattr(self, "max_num_reqs", input_batch.num_reqs),
-                    input_batch.num_reqs,
-                ),
-                self._tree_chain_width(),
-                self._kv_cache_views_by_name,
-                self.kv_cache_config.kv_cache_groups,
-                self.device,
-                storage=getattr(self, "_tree_compaction_storage", None),
-                arena_span=verifier.accepted_arenas.shape[1] - 1,
+            # The real compactor is built inside ``initialize_kv_cache`` from
+            # the profiling-phase reservation; reaching compaction without it
+            # is the exact OOM the reservation prevents. Fail closed.
+            raise RuntimeError(
+                "tree accepted-KV compaction ran without its profiling-time "
+                "reservation (TreeKVCompaction was never initialized)."
             )
-            self._tree_compaction = compaction
         block_tables = self.block_tables.gather_block_tables(
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
