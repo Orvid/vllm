@@ -74,12 +74,12 @@ def _packed(trees: list[TreeDraft]) -> torch.Tensor:
 
 
 def _assert_tree_equal(a: TreeDraft, b: TreeDraft) -> None:
+    # The slim carry round-trips tokens, parents and (derived) depths; arena
+    # and words are reconstructed as arange/zeros.
     assert torch.equal(a.token_ids, b.token_ids)
     assert torch.equal(a.depths, b.depths)
     assert torch.equal(a.parents, b.parents)
     assert torch.equal(a.arena, b.arena)
-    assert torch.equal(a.words, b.words)
-    assert torch.equal(a.num_nodes, b.num_nodes)
 
 
 def test_tree_draft_lists_roundtrip():
@@ -153,11 +153,7 @@ def test_tree_draft_carry_through_handler_batched():
     expected = [t.to_lists() for t in trees]
     for got, exp in zip(res.spec_tree_draft, expected):
         assert got.token_ids == exp.token_ids
-        assert got.depths == exp.depths
         assert got.parents == exp.parents
-        assert got.arena == exp.arena
-        assert got.words == exp.words
-        assert got.num_nodes == exp.num_nodes
 
     # The stash is consumed by the take: a second take returns no trees.
     res2 = h.get_draft_tokens()
@@ -234,16 +230,10 @@ def test_from_lists_batched_variable_widths():
     like tree.token_ids.shape[0] == scheduled count still hold)."""
     s0 = _tree(4).to_lists()
     s2 = _tree(6).to_lists()
-    s2.num_nodes = 6
     stashed = [s0, None, s2]
     back = TreeDraft.from_lists_batched(stashed, device="cuda")
     assert back[0].token_ids.shape[0] == 4
     assert back[2].token_ids.shape[0] == 6
-    assert int(back[0].num_nodes.reshape(-1)[0]) == 4
-    assert int(back[2].num_nodes.reshape(-1)[0]) == 6
     for r in (0, 2):
         assert back[r].token_ids.tolist() == stashed[r].token_ids
-        assert back[r].depths.tolist() == stashed[r].depths
         assert back[r].parents.tolist() == stashed[r].parents
-        assert back[r].arena.tolist() == stashed[r].arena
-        assert back[r].words.tolist() == stashed[r].words

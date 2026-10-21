@@ -312,7 +312,6 @@ class SchedulerOutput:
 
     # req_id -> stashed tree, parallel to scheduled_spec_decode_tokens.
     # Only present for tree requests; empty for all other methods.
-    spec_tree_draft: "dict[str, StashedTree]" = field(default_factory=dict)
 
     # Deprecated: cascade attention has been removed, so this is always empty.
     # Kept for out-of-tree schedulers and workers.
@@ -329,7 +328,6 @@ class SchedulerOutput:
             scheduled_encoder_inputs={},
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
-            spec_tree_draft={},
         )
 
 

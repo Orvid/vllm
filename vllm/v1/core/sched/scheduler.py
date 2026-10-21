@@ -665,8 +665,6 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
-        # trees for the scheduled spec tokens (parallel to the above).
-        spec_tree_draft: dict[str, StashedTree] = {}
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
         # Whether a waiting request was admitted with prompt left to compute.
@@ -890,7 +888,6 @@ class Scheduler(SchedulerInterface):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
-                            spec_tree_draft.pop(preempted_req_id, None)
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(
                                 preempted_req_id, None
                             )
@@ -942,18 +939,20 @@ class Scheduler(SchedulerInterface):
                     if len(spec_token_ids) > num_scheduled_spec_tokens:
                         spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
                     scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
-                    if request.tree_draft is not None:
-                        tree = request.tree_draft
-                        if len(tree.token_ids) > len(spec_token_ids):
-                            # Budget trimming dropped some drafts; trim the tree
-                            # so its node count matches the scheduled tokens.
-                            tree = tree.truncated(len(spec_token_ids))
-                        spec_tree_draft[request.request_id] = tree
+                    if request.tree_draft is not None and len(
+                        request.tree_draft.token_ids
+                    ) > len(spec_token_ids):
+                        # Budget trimming dropped some drafts; trim the tree so
+                        # its node count matches the scheduled tokens. The
+                        # stashed tree stays on the request for the grammar
+                        # bitmask step.
+                        request.tree_draft = request.tree_draft.truncated(
+                            len(spec_token_ids)
+                        )
 
                 # New spec tokens will be set in `update_draft_token_ids` before the
                 # next step when applicable.
                 request.spec_token_ids = []
-                request.tree_draft = None
 
             # Encoder-related.
             if encoder_inputs_to_schedule:
@@ -1607,7 +1606,6 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens=num_scheduled_tokens,
             total_num_scheduled_tokens=total_num_scheduled_tokens,
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
-            spec_tree_draft=spec_tree_draft,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
             scheduled_encoder_input_stats=scheduled_encoder_input_stats,
             preempted_req_ids=self.reset_preempted_req_ids,
@@ -2117,11 +2115,19 @@ class Scheduler(SchedulerInterface):
         if not structured_output_request_ids:
             return None
 
+        # The scheduled trees live on the requests (trimmed to the
+        # scheduled draft count at schedule time); the grammar steer reads
+        # them per request.
+        tree_drafts: dict[str, StashedTree] = {}
+        for req_id in structured_output_request_ids:
+            request = self.requests.get(req_id)
+            if request is not None and request.tree_draft is not None:
+                tree_drafts[req_id] = request.tree_draft
         bitmask = self.structured_output_manager.grammar_bitmask(
             self.requests,
             structured_output_request_ids,
             scheduler_output.scheduled_spec_decode_tokens,
-            scheduler_output.spec_tree_draft,
+            tree_drafts or None,
         )
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_acceptable_drafts = [
@@ -2696,7 +2702,6 @@ class Scheduler(SchedulerInterface):
         num_invalid_spec_tokens: dict[str, int] = {}
 
         sched_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
-        trees = draft_token_ids.spec_tree_draft
         for i, (req_id, spec_token_ids) in enumerate(
             zip(
                 draft_token_ids.req_ids,
@@ -2716,14 +2721,6 @@ class Scheduler(SchedulerInterface):
             # Trim drafts to scheduled number of spec tokens
             # (needed for chunked prefill case for example).
             del spec_token_ids[orig_num_spec_tokens:]
-            # Carry the stashed tree into the scheduled step,
-            # trimmed to the same scheduled spec-token count as the drafts.
-            if trees is not None:
-                tree = trees[i]
-                if tree is not None:
-                    scheduler_output.spec_tree_draft[req_id] = tree.truncated(
-                        orig_num_spec_tokens
-                    )
             # Filter out spec tokens which do not adhere to the grammar.
             spec_token_ids = self.structured_output_manager.validate_tokens(
                 request, spec_token_ids

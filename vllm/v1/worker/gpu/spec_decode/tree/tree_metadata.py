@@ -25,34 +25,39 @@ class TreeDraft:
     num_nodes: torch.Tensor | None = None
 
     def to_lists(self) -> StashedTree:
-        """Portable python-list form for the scheduler hop (not GPU tensors)."""
-        num_nodes = int(self.num_nodes.item()) if self.num_nodes is not None else None
+        """Portable python-list form for the scheduler hop (not GPU tensors).
+
+        The carry keeps only what the grammar steer reads (node tokens and
+        parent arenas); the device side keeps its own packed form.
+        """
         return StashedTree(
             token_ids=self.token_ids.tolist(),
-            depths=self.depths.tolist(),
             parents=self.parents.tolist(),
-            arena=self.arena.tolist(),
-            words=self.words.tolist(),
-            num_nodes=num_nodes,
         )
 
     @classmethod
     def from_lists(
         cls, stashed: StashedTree, device: str | torch.device
     ) -> "TreeDraft":
-        """Re-materialize the tensors back on ``device`` (int64, num_nodes i32)."""
-        num_nodes = (
-            torch.tensor([stashed.num_nodes], dtype=torch.int32, device=device)
-            if stashed.num_nodes is not None
-            else None
+        """Re-materialize the tensors back on ``device`` (int64). Depths are
+        re-derived from the parents (depth(child) = depth(parent) + 1), arena
+        is arange and words zeroed."""
+        parents = torch.tensor(stashed.parents, dtype=torch.long, device=device)
+        n = parents.shape[0]
+        depths = torch.empty(n, dtype=torch.long, device=device)
+        for i in range(n):
+            p = int(parents[i])
+            depths[i] = depths[p] + 1 if p >= 0 else 1
+        token_ids = torch.tensor(
+            stashed.token_ids, dtype=torch.long, device=device
         )
         return cls(
-            token_ids=torch.tensor(stashed.token_ids, dtype=torch.long, device=device),
-            depths=torch.tensor(stashed.depths, dtype=torch.long, device=device),
-            parents=torch.tensor(stashed.parents, dtype=torch.long, device=device),
-            arena=torch.tensor(stashed.arena, dtype=torch.long, device=device),
-            words=torch.tensor(stashed.words, dtype=torch.long, device=device),
-            num_nodes=num_nodes,
+            token_ids=token_ids,
+            depths=depths,
+            parents=parents,
+            arena=torch.arange(n, dtype=torch.long, device=device),
+            words=torch.zeros(n, dtype=torch.long, device=device),
+            num_nodes=torch.tensor([n], dtype=torch.int32, device=device),
         )
 
     @classmethod
@@ -189,15 +194,13 @@ class TreeBatch:
                 continue
             n = widths[r]
             fields[0, r, :n] = s.token_ids
-            fields[1, r, :n] = s.depths
+            # The slim carry keeps only tokens + parents; re-derive the
+            # depths (parent-following) and zero the words.
+            for i, p in enumerate(s.parents):
+                fields[1, r, i] = fields[1, r, p] + 1 if p >= 0 else 1
             fields[2, r, :n] = s.parents
-            fields[3, r, :n] = s.arena
-            fields[4, r, :n] = s.words
-            if s.num_nodes is not None:
-                has_nn[r] = True
-                nn[r] = min(max(int(s.num_nodes), 0), n)
-            else:
-                nn[r] = n
+            fields[3, r, :n] = np.arange(n)
+            nn[r] = n
         flat_t = async_tensor_h2d(flat, device=device)
         fields_t = flat_t[: 5 * R * W].view(5, R, W)
         nn_t = flat_t[5 * R * W : 5 * R * W + R]

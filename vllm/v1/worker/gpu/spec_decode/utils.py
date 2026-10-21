@@ -200,17 +200,9 @@ class DraftTokensHandler:
         packed = self._tree_packed_np
         assert packed is not None, "a pending tree stash must have staged rows"
         W = self._tree_arr_w
-        arena = list(range(W))
         rows = packed.tolist()
         out: list[StashedTree | None] = [
-            StashedTree(
-                token_ids=row[:W],
-                depths=row[W : 2 * W],
-                parents=row[2 * W : 3 * W],
-                arena=arena.copy(),
-                words=row[3 * W : 4 * W],
-                num_nodes=row[4 * W],
-            )
+            StashedTree(token_ids=row[:W], parents=row[2 * W : 3 * W])
             for row in rows
         ]
         self._tree_pending = False

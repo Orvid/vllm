@@ -2382,9 +2382,8 @@ def _make_draft_tree() -> TreeDraft:
 
 
 def test_scheduler_carries_tree_draft_to_scheduled_output():
-    """A tree stashed via ``update_draft_token_ids`` lands in
-    ``SchedulerOutput.spec_tree_draft`` for the scheduled step and
-    re-materializes to the original ``TreeDraft``."""
+    """A tree stashed via ``update_draft_token_ids`` lands on the request for
+    the scheduled step and re-materializes to the original ``TreeDraft``."""
     scheduler = create_scheduler(num_speculative_tokens=3)
     [req] = create_requests(num_requests=1, num_tokens=1)
     scheduler.add_request(req)
@@ -2407,14 +2406,11 @@ def test_scheduler_carries_tree_draft_to_scheduled_output():
     )
     output = scheduler.schedule()
     assert output.scheduled_spec_decode_tokens[rid] == [7, 8, 9]
-    assert rid in output.spec_tree_draft
-    back = TreeDraft.from_lists(output.spec_tree_draft[rid], device="cpu")
+    stashed = req.tree_draft
+    assert stashed is not None
+    back = TreeDraft.from_lists(stashed, device="cpu")
     assert torch.equal(back.token_ids, tree.token_ids)
-    assert torch.equal(back.depths, tree.depths)
     assert torch.equal(back.parents, tree.parents)
-    assert torch.equal(back.arena, tree.arena)
-    assert torch.equal(back.words, tree.words)
-    assert torch.equal(back.num_nodes, tree.num_nodes)
 
 
 def test_scheduler_trims_tree_to_scheduled_spec_token_count():
@@ -2449,15 +2445,12 @@ def test_scheduler_trims_tree_to_scheduled_spec_token_count():
     output = scheduler.schedule()
     scheduled = output.scheduled_spec_decode_tokens[rid]
     assert len(scheduled) < len(tree.token_ids), "budget should have trimmed"
-    stashed = output.spec_tree_draft[rid]
+    stashed = req.tree_draft
+    assert stashed is not None
     assert len(stashed.token_ids) == len(scheduled)
-    assert stashed.num_nodes == len(scheduled)
     back = TreeDraft.from_lists(stashed, device="cpu")
     assert torch.equal(back.token_ids, tree.token_ids[: len(scheduled)])
     assert torch.equal(back.arena, tree.arena[: len(scheduled)])
-    assert torch.equal(
-        back.num_nodes, torch.tensor([len(scheduled)], dtype=torch.int32)
-    )
 
 
 def test_per_request_spec_decode_detailed_records_per_step():
@@ -7814,17 +7807,16 @@ def test_update_draft_token_ids_in_output_strips_padding():
     assert scheduler_output.num_invalid_spec_tokens == {request.request_id: 2}
 
 
-def test_update_draft_token_ids_in_output_carries_tree():
-    """The async/deferred output path must carry the tree into
-    ``scheduler_output.spec_tree_draft``, trimmed to the scheduled spec-token
-    count, mirroring the sync ``update_draft_token_ids`` path."""
+def test_update_draft_token_ids_in_output_validates_scheduled_drafts():
+    """The async/deferred output path trims scheduled drafts to the
+    scheduled spec-token count; the stashed tree keeps its own width until
+    schedule time (which trims it to match)."""
     scheduler = create_scheduler(num_speculative_tokens=4)
     request = _decode_ready_request(scheduler)
 
     # Budget trimming leaves only 2 of the 3 drafted (tree) slots scheduled.
     scheduler_output = SimpleNamespace(
         scheduled_spec_decode_tokens={request.request_id: [0, 0]},
-        spec_tree_draft={},
         num_invalid_spec_tokens=None,
     )
     tree = _make_draft_tree()  # 3 nodes [7, 8, 9]
@@ -7836,11 +7828,12 @@ def test_update_draft_token_ids_in_output_carries_tree():
         ),
         scheduler_output,
     )
-    stashed = scheduler_output.spec_tree_draft[request.request_id]
+    assert scheduler_output.num_invalid_spec_tokens == {}
+    # The fresh carry stays full-width on the request; the next schedule
+    # trims it to the scheduled count.
+    stashed = request.tree_draft
     assert stashed is not None
-    assert stashed.token_ids == [7, 8]
-    assert len(stashed.parents) == len(stashed.arena) == 2
-    assert stashed.num_nodes == 2
+    assert stashed.token_ids == [7, 8, 9]
 
 
 def test_diffusion_canvas_width_defaults_to_the_served_canvas():

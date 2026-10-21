@@ -365,16 +365,12 @@ class AsyncModelRunnerOutput(ABC):
 
 @dataclass
 class StashedTree:
-    # Python-list form of a per-request TreeDraft; the only form that crosses
-    # the worker -> scheduler hop (plain ints, not GPU tensors). Rebuild with
-    # TreeDraft.from_lists on the side that needs tensors.
+    # Python-list form of a per-request tree carry; the only form that crosses
+    # the worker -> scheduler hop (plain ints, not GPU tensors). The grammar
+    # steer reads the tree's node tokens and parent arenas; the device side
+    # keeps its own packed form.
     token_ids: list[int]
-    depths: list[int]
     parents: list[int]
-    arena: list[int]
-    words: list[int]
-    # len(token_ids), kept to match the builder's num_nodes; None if absent.
-    num_nodes: int | None = None
 
     def truncated(self, n: int) -> "StashedTree":
         """First ``n`` nodes; parents are prefix-closed (``parents[i] < i``), so
@@ -382,11 +378,7 @@ class StashedTree:
         trimmed to ``n``."""
         return StashedTree(
             token_ids=self.token_ids[:n],
-            depths=self.depths[:n],
             parents=self.parents[:n],
-            arena=self.arena[:n],
-            words=self.words[:n],
-            num_nodes=n if self.num_nodes is not None else None,
         )
 
 

@@ -94,11 +94,7 @@ def _make_tree(letters) -> _Tree:
 def _stashed(tree: _Tree) -> StashedTree:
     return StashedTree(
         token_ids=list(tree.token_ids),
-        depths=list(tree.depths),
         parents=list(tree.parents),
-        arena=list(range(len(tree.token_ids))),
-        words=[0] * len(tree.token_ids),
-        num_nodes=len(tree.token_ids),
     )
 
 
