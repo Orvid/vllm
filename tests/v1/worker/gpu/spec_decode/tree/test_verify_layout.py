@@ -14,6 +14,9 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    _prepare_tree_inputs_cpu,
+)
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import prepare_tree_inputs
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
@@ -114,7 +117,17 @@ def _run(batch: dict[str, torch.Tensor]) -> None:
         if t is not None:
             tok[r, : widths[r]] = t.token_ids
             dep[r, : widths[r]] = t.depths
-    prepare_tree_inputs(
+    # The device rewrite runs the triton kernel; the CPU reference is the
+    # test helper (production has no CPU tree path).
+    call = _prepare_tree_inputs_cpu if device.type == "cpu" else prepare_tree_inputs
+    kwargs: dict[str, object] = {
+        "num_new_sampled_tokens": batch["num_new_sampled_tokens"],
+    }
+    if device.type != "cpu":
+        # The device rewrite consumes the batched tree_batch; the CPU
+        # reference takes the per-request trees only.
+        kwargs["tree_batch"] = (tok, dep, torch.from_numpy(widths).to(device))
+    call(
         batch["input_ids"],
         batch["positions"],
         batch["slot_positions"],
@@ -126,8 +139,7 @@ def _run(batch: dict[str, torch.Tensor]) -> None:
         batch["cu_num_logits"],
         batch["logits_indices"],
         trees,
-        num_new_sampled_tokens=batch["num_new_sampled_tokens"],
-        tree_batch=(tok, dep, torch.from_numpy(widths).to(device)),
+        **kwargs,
     )
 
 

@@ -2114,11 +2114,6 @@ class SpeculativeConfig:
         """Whether drafts are verified as a tree (``tree_selection``)."""
         return self.tree_selection is not None
 
-    def get_num_draft_tokens(self) -> int:
-        if self.use_tree() and self.tree_budget is not None:
-            return int(round(self.tree_s * self.tree_budget))
-        return self.num_speculative_tokens
-
     def _validate_tree(self) -> None:
         if self.num_speculative_tokens is None:
             raise ValueError("tree verification requires num_speculative_tokens")

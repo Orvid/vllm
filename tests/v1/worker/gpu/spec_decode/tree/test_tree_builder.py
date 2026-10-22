@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Parity tests for the triton tree builder vs the torch reference builder.
 
+
 The reference (``build_tree_naive``) re-orders every successor row best-first
 internally, exactly like the kernel, so both are fed the same raw rows whose
 per-predecessor orders differ. ``torch.equal`` is the bit-identical gate.
@@ -10,8 +11,10 @@ per-predecessor orders differ. ``torch.equal`` is the bit-identical gate.
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    build_tree_naive,
+)
 from vllm.v1.worker.gpu.spec_decode.tree.selection.df2t import TreeBuilder
-from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import build_tree_naive
 
 
 def _raw_inputs(R, L, K, B, seed):

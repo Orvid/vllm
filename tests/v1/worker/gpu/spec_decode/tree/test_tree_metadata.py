@@ -6,10 +6,10 @@ from itertools import product
 
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
-    TreeDraft,
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
     build_tree_naive,
 )
+from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
 
 
 def _all_prefixes(K: int, L: int) -> list[tuple[int, ...]]:

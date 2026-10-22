@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 import dataclasses
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -10,6 +11,10 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    tree_draft_from_lists,
+    tree_draft_to_lists,
+)
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -2402,13 +2407,13 @@ def test_scheduler_carries_tree_draft_to_scheduled_output():
 
     tree = _make_draft_tree()
     scheduler.update_draft_token_ids(
-        DraftTokenIds([rid], [[7, 8, 9]], spec_tree_draft=[tree.to_lists()])
+        DraftTokenIds([rid], [[7, 8, 9]], spec_tree_draft=[tree_draft_to_lists(tree)])
     )
     output = scheduler.schedule()
     assert output.scheduled_spec_decode_tokens[rid] == [7, 8, 9]
     stashed = req.tree_draft
     assert stashed is not None
-    back = TreeDraft.from_lists(stashed, device="cpu")
+    back = tree_draft_from_lists(stashed, device="cpu")
     assert torch.equal(back.token_ids, tree.token_ids)
     assert torch.equal(back.parents, tree.parents)
 
@@ -2440,7 +2445,7 @@ def test_scheduler_trims_tree_to_scheduled_spec_token_count():
 
     tree = _make_draft_tree()
     scheduler.update_draft_token_ids(
-        DraftTokenIds([rid], [[7, 8, 9]], spec_tree_draft=[tree.to_lists()])
+        DraftTokenIds([rid], [[7, 8, 9]], spec_tree_draft=[tree_draft_to_lists(tree)])
     )
     output = scheduler.schedule()
     scheduled = output.scheduled_spec_decode_tokens[rid]
@@ -2448,7 +2453,7 @@ def test_scheduler_trims_tree_to_scheduled_spec_token_count():
     stashed = req.tree_draft
     assert stashed is not None
     assert len(stashed.token_ids) == len(scheduled)
-    back = TreeDraft.from_lists(stashed, device="cpu")
+    back = tree_draft_from_lists(stashed, device="cpu")
     assert torch.equal(back.token_ids, tree.token_ids[: len(scheduled)])
     assert torch.equal(back.arena, tree.arena[: len(scheduled)])
 
@@ -7824,7 +7829,7 @@ def test_update_draft_token_ids_in_output_validates_scheduled_drafts():
         DraftTokenIds(
             [request.request_id],
             [[7, 8, 9]],
-            spec_tree_draft=[tree.to_lists()],
+            spec_tree_draft=[tree_draft_to_lists(tree)],
         ),
         scheduler_output,
     )

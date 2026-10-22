@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Regression tests for the per-step verifier perf restructure (fast path).
 
+
 Two guarantees, both bit-identity discriminations on the PRODUCTION device loop
 (``_verify_device``, the no-params/seeds path the runner takes every step):
 
@@ -22,6 +23,10 @@ Two guarantees, both bit-identity discriminations on the PRODUCTION device loop
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    _verify_device,
+    sampled_verify,
+)
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     tree_verify_reference,
 )
@@ -92,7 +97,8 @@ def test_all_greedy_fast_path_bit_identical_and_multinomial_free(monkeypatch):
     def run(all_greedy):
         tv = TreeVerifier(R, B, V, device, num_rounds=1 + B)
         gm = torch.full((R,), True, dtype=torch.bool, device=device)
-        s, n = tv(
+        s, n = sampled_verify(
+            tv,
             target.clone(),
             token_ids.to(device),
             parents.to(device),
@@ -143,7 +149,8 @@ def test_greedy_fused_walk_bit_identical_to_torch_loop():
 
         # unfused torch loop (reference)
         tv_u = TV(R, B, V, device, num_rounds=1 + B)
-        s_u, n_u = tv_u._verify_device(
+        s_u, n_u = _verify_device(
+            tv_u,
             target.clone(),
             token_ids_d.clone(),
             parents_d.clone(),
@@ -157,7 +164,8 @@ def test_greedy_fused_walk_bit_identical_to_torch_loop():
 
         # fused kernel (production)
         tv_f = TV(R, B, V, device, num_rounds=1 + B)
-        s_f, n_f = tv_f._verify_device(
+        s_f, n_f = _verify_device(
+            tv_f,
             target.clone(),
             token_ids_d.clone(),
             parents_d.clone(),
@@ -188,7 +196,8 @@ def test_greedy_fused_walk_bit_identical_to_torch_loop():
     target = torch.randn(R, 1 + B, V, device=device)
     tv = TV(R, B, V, device, num_rounds=1 + B)
     gm = torch.full((R,), True, dtype=torch.bool, device=device)
-    s, n = tv(
+    s, n = sampled_verify(
+        tv,
         target.clone(),
         token_ids.to(device),
         parents.to(device),
@@ -219,7 +228,8 @@ def test_alloc_rewrite_preserves_observable_contract():
 
     tv = TreeVerifier(R, B, V, device, num_rounds=1 + B)
     gm = torch.full((R,), True, dtype=torch.bool, device=device)
-    sampled, num_sampled = tv(
+    sampled, num_sampled = sampled_verify(
+        tv,
         target.clone(),
         token_ids.to(device),
         parents.to(device),

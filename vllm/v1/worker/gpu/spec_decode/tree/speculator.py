@@ -130,61 +130,23 @@ class TreeSpeculatorMixin:
         width = self.draft_tokens.shape[1]
         self.draft_tokens[:num_reqs] = tree.token_ids[:num_reqs, :width]
 
-    def get_latest_tree_drafts(self, num_reqs: int) -> list[TreeDraft | None] | None:
-        """Per-request ``TreeDraft`` for the current batch, or None before the
-        first build.
-
-        Reads the selector's persistent buffers, which every build overwrites
-        whether it ran eagerly or inside a replayed drafter graph.
-
-        Raises:
-            RuntimeError: if ``num_reqs`` exceeds the rows the most recent build
-                wrote (a stale-buffer over-read).
-
-        """
-        if self._last_tree is None:
-            return None
-        self._check_built_rows(num_reqs)
-        s = self.tree_selector
-        return [
-            TreeDraft(
-                token_ids=s.token_ids[i],
-                depths=s.depths[i],
-                parents=s.parents[i],
-                arena=s.arena[i],
-                words=s.words[i],
-                num_nodes=s.num_nodes[i : i + 1],
-            )
-            for i in range(num_reqs)
-        ]
-
-    def _check_built_rows(self, num_reqs: int) -> None:
-        if num_reqs > self._last_built_rows:
-            raise RuntimeError(
-                "tree read would over-read the last tree build: "
-                f"{num_reqs} requests but only {self._last_built_rows} rows "
-                "were built; draft/tree timing diverged."
-            )
-
     def get_latest_tree_packed(self, num_reqs: int) -> torch.Tensor | None:
         """The batch's trees as packed ``[num_reqs, 4 * nodes_max + 1]`` rows
         (tokens | depths | parents | words | num_nodes), or ``None`` before the
         first build."""
         if self._last_tree is None:
             return None
-        self._check_built_rows(num_reqs)
+        if num_reqs > self._last_built_rows:
+            raise RuntimeError(
+                "tree read would over-read the last tree build: "
+                f"{num_reqs} requests but only {self._last_built_rows} rows "
+                "were built; draft/tree timing diverged."
+            )
         return self.tree_selector.packed[:num_reqs]
 
     def _mark_draft_graph_built(self, rows: int) -> None:
         """Record the row count a replayed drafter graph just wrote."""
         self._last_built_rows = rows
-
-    @property
-    def latest_tree_drafts(self) -> list[TreeDraft | None] | None:
-        """:meth:`get_latest_tree_drafts` over the last build's own width."""
-        if self._last_tree is None:
-            return None
-        return self.get_latest_tree_drafts(self._last_tree.token_ids.shape[0])
 
 
 def tree_speculator_class(drafter_cls: type) -> type:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for compacting the accepted chain's KV into canonical slots.
 
+
 The KV-compaction primitive: after the tree verify accepts a
 chain, accepted nodes' K/V still live at their scattered tree-block slots
 ``C + 1 + arena`` while inference reads context by ``position -> slot`` (slot
@@ -18,7 +19,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.tree.compaction import compact_accepted_chain
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    compact_accepted_chain,
+)
 
 
 def _make_layer(num_slots, num_heads, head_dim):

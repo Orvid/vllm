@@ -565,50 +565,6 @@ def _prepare_tree_rows_kernel(
         tl.store(input_ids_ptr + node_rows, tok, mask=ok)
 
 
-def _prepare_tree_inputs_cpu(
-    input_ids: torch.Tensor,
-    positions: torch.Tensor,
-    slot_positions: torch.Tensor,
-    idx_mapping: torch.Tensor,
-    last_sampled_tokens: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    seq_lens: torch.Tensor,
-    prefill_len: torch.Tensor,
-    cu_num_logits: torch.Tensor,
-    logits_indices: torch.Tensor,
-    trees: "Sequence[TreeDraft | None]",
-    num_new_sampled_tokens: int = 1,
-) -> None:
-    """CPU reference of the tree-block rewrite (tests only; GPU uses the
-    triton kernel below so no host scalar round-trip gates the rewrite)."""
-    num_reqs = idx_mapping.shape[0]
-    for req_idx in range(num_reqs):
-        tree = trees[req_idx]
-        if tree is None:
-            continue
-        num_nodes = tree.token_ids.shape[0]
-        num_logits = int(cu_num_logits[req_idx + 1].item()) - int(
-            cu_num_logits[req_idx].item()
-        )
-        block_start = int(query_start_loc[req_idx + 1].item()) - num_logits
-        assert num_logits == num_nodes + num_new_sampled_tokens, (
-            f"scheduled {num_logits} logit rows for a {num_nodes}-node tree"
-        )
-        anchor_pos = int(positions[block_start].item())
-        node_rows = slice(block_start + 1, block_start + 1 + num_nodes)
-        positions[node_rows] = anchor_pos + tree.depths
-        slot_positions[block_start] = anchor_pos
-        slot_positions[node_rows] = anchor_pos + 1 + tree.arena
-        logits_start = int(cu_num_logits[req_idx].item())
-        logits_indices[logits_start : logits_start + num_logits] = torch.arange(
-            block_start, block_start + num_logits, device=logits_indices.device
-        )
-        req_state_idx = int(idx_mapping[req_idx].item())
-        if int(seq_lens[req_idx].item()) > int(prefill_len[req_state_idx].item()):
-            input_ids[block_start] = last_sampled_tokens[req_state_idx]
-            input_ids[node_rows] = tree.token_ids
-
-
 def prepare_tree_inputs(
     input_ids: torch.Tensor,
     positions: torch.Tensor,
@@ -644,13 +600,12 @@ def prepare_tree_inputs(
     ``num_computed_tokens`` for a decode step), which ``prepare_pos_seq_lens``
     guarantees. Requests with a None tree are left untouched.
 
-    On CUDA the rewrite runs as one fixed-shape triton launch with per-request
-    masking, so the per-request ``.item()`` scalar round-trips of the older
-    host loop never gate the per-step path; the host loop remains as the CPU
-    reference (``_prepare_tree_inputs_cpu``). The scheduled width must equal
+    The rewrite runs as one fixed-shape triton launch with per-request
+    masking (no per-request ``.item()`` scalar round-trips on the per-step
+    path). The scheduled width must equal
     ``cu_num_logits[r+1] - cu_num_logits[r] - 1`` per tree request (the caller
     asserts draft count vs tree width upstream); the kernel derives each
-    request's block start from that width, matching the host reference.
+    request's block start from that width.
 
     Args:
         input_ids: [num_tokens_after_padding] int32.
@@ -674,22 +629,6 @@ def prepare_tree_inputs(
     """
     num_reqs = idx_mapping.shape[0]
     assert num_new_sampled_tokens == 1, "tree verify supports one anchor"
-    if input_ids.device.type == "cpu":
-        _prepare_tree_inputs_cpu(
-            input_ids,
-            positions,
-            slot_positions,
-            idx_mapping,
-            last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            prefill_len,
-            cu_num_logits,
-            logits_indices,
-            trees,
-            num_new_sampled_tokens=num_new_sampled_tokens,
-        )
-        return
     assert tree_batch is not None, (
         "the device tree-block rewrite requires the batched tree_batch"
     )

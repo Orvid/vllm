@@ -28,36 +28,6 @@ if TYPE_CHECKING:
     )
 
 
-def pack_tree_mask_inputs(
-    trees: "list[TreeDraft | None] | None",
-    num_reqs: int,
-    B: int,
-    device: torch.device,
-) -> torch.Tensor:
-    """Pack per-request ancestor-or-self words into a ``[num_reqs, B]`` tensor.
-
-    Args:
-        trees: [num_reqs] per-request ``TreeDraft`` (from the scheduler carry),
-            or None for requests without a tree.
-        num_reqs: Batch size.
-        B: Node-count ceiling (``max_tree_budget``).
-        device: Target device; tree words already live there.
-
-    Returns:
-        ``words`` [num_reqs, B] int64, zero for requests with no tree / fewer
-        nodes (padding bits never match, so they attach no nodes).
-
-    """
-    words = torch.zeros(num_reqs, B, dtype=torch.long, device=device)
-    if trees is None:
-        return words
-    for r, tree in enumerate(trees):
-        if tree is not None:
-            words[r, : tree.words.shape[0]] = tree.words
-    return words
-
-
-@triton.jit
 def _fill_tree_mask_kernel(
     words_out_ptr,  # [max_num_reqs, OUT_W] int64
     c_out_ptr,  # [max_num_reqs] int32
@@ -104,7 +74,7 @@ def fill_tree_mask_inputs_batched(
     assert words_out.is_contiguous() and depths_out.is_contiguous()
     assert depths_out.shape == words_out.shape
     assert tree_batch.words.stride(0) == tree_batch.depths.stride(0)
-    _fill_tree_mask_kernel[(words_out.shape[0],)](
+    _fill_tree_mask_kernel[(words_out.shape[0],)](  # type: ignore[misc]
         words_out,
         c_per_req_out,
         depths_out,

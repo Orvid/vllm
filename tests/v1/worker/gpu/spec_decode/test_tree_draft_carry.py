@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Round-trip tests for carrying a per-request ``TreeDraft`` beside draft tokens.
 
+
 The tree verify step needs the tree structure one engine step after it
 is proposed. It rides the same hop as ``DraftTokenIds`` (worker -> scheduler ->
 scheduled spec tokens) as plain python lists, so these tests pin the
@@ -13,10 +14,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
-    TreeDraft,
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
     build_tree_naive,
+    tree_draft_from_lists,
+    tree_draft_from_lists_batched,
+    tree_draft_to_lists,
 )
+from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
 
@@ -84,7 +88,7 @@ def _assert_tree_equal(a: TreeDraft, b: TreeDraft) -> None:
 
 def test_tree_draft_lists_roundtrip():
     tree = _tree()
-    back = TreeDraft.from_lists(tree.to_lists(), device="cpu")
+    back = tree_draft_from_lists(tree_draft_to_lists(tree), device="cpu")
     _assert_tree_equal(back, tree)
 
 
@@ -94,7 +98,9 @@ def test_tree_draft_carry_through_handler():
     tree = _tree_on("cuda")
     batch = SimpleNamespace(req_ids=["0"], has_structured_output_reqs=False)
     h.set_draft_tokens(
-        batch, torch.zeros(1, 4, device="cuda", dtype=torch.long), trees=[tree]
+        batch,
+        torch.zeros(1, 4, device="cuda", dtype=torch.long),
+        tree_packed=_packed([tree]),
     )
 
     res = h.get_draft_tokens()
@@ -102,7 +108,7 @@ def test_tree_draft_carry_through_handler():
     assert res.req_ids == ["0"]
     assert res.spec_tree_draft is not None
     (stashed,) = res.spec_tree_draft
-    back = TreeDraft.from_lists(stashed, device="cuda")
+    back = tree_draft_from_lists(stashed, device="cuda")
     _assert_tree_equal(back, tree)
 
 
@@ -118,19 +124,6 @@ def test_no_tree_path_returns_placeholders_unchanged():
     assert res.draft_token_ids == [[-1, -1, -1], [-1, -1, -1]]
     assert res.spec_tree_draft is None
 
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_tree_length_mismatch_raises():
-    """A trees list whose length differs from the batch request count must
-    raise, never silently mismatched to the wrong request."""
-    h = DraftTokensHandler()
-    batch = SimpleNamespace(req_ids=["0", "1"], has_structured_output_reqs=False)
-    with pytest.raises(ValueError, match="trees length"):
-        h.set_draft_tokens(
-            batch,
-            torch.zeros(2, 4, device="cuda", dtype=torch.long),
-            trees=[_tree()],
-        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -150,7 +143,7 @@ def test_tree_draft_carry_through_handler_batched():
     assert res is not None
     assert res.req_ids == ["0", "1"]
     assert res.spec_tree_draft is not None
-    expected = [t.to_lists() for t in trees]
+    expected = [tree_draft_to_lists(t) for t in trees]
     for got, exp in zip(res.spec_tree_draft, expected):
         assert got.token_ids == exp.token_ids
         assert got.parents == exp.parents
@@ -162,7 +155,7 @@ def test_tree_draft_carry_through_handler_batched():
     # Rebuilt trees, variable widths + a treeless request in the middle.
     stashed = res.spec_tree_draft
     stashed[1] = None
-    back = TreeDraft.from_lists_batched(stashed, device="cuda")
+    back = tree_draft_from_lists_batched(stashed, device="cuda")
     assert back[1] is None
     tree0 = trees[0]
     _assert_tree_equal(back[0], tree0)
@@ -228,10 +221,10 @@ def test_from_lists_batched_variable_widths():
     """Per-request widths survive the batched rebuild (a scheduler-trimmed
     tree keeps its truncated width and num_nodes, so downstream shape checks
     like tree.token_ids.shape[0] == scheduled count still hold)."""
-    s0 = _tree(4).to_lists()
-    s2 = _tree(6).to_lists()
+    s0 = tree_draft_to_lists(_tree(4))
+    s2 = tree_draft_to_lists(_tree(6))
     stashed = [s0, None, s2]
-    back = TreeDraft.from_lists_batched(stashed, device="cuda")
+    back = tree_draft_from_lists_batched(stashed, device="cuda")
     assert back[0].token_ids.shape[0] == 4
     assert back[2].token_ids.shape[0] == 6
     for r in (0, 2):

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the torch TreeVerifier (traversal rule).
 
+
 The verifier must reproduce ``tree_verify_reference`` exactly but vectorized
 across requests: at each depth draw ONE token from the fully processed target
 distribution at the current row, descend iff it is a child of the current node,
@@ -17,6 +18,9 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    sampled_verify,
+)
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     _processed as _ref_processed,
 )
@@ -106,7 +110,7 @@ def test_df2t_verify_supports_logprobs():
         num_nodes.to(device),
     )
     tv = TreeVerifier(R, B, V, device)
-    sampled, ns = tv(target, token_ids, parents, num_nodes, greedy=True)
+    sampled, ns = sampled_verify(tv, target, token_ids, parents, num_nodes, greedy=True)
     processed = target.reshape(-1, V)
     cu_np = np.cumsum([0] + [1 + B] * R)
     state_np = np.zeros(R, dtype=np.intp)
@@ -269,7 +273,9 @@ def test_tree_verifier_matches_reference_greedy(device):
     num_nodes = num_nodes.to(device)
 
     tv = TreeVerifier(num_reqs, B, vocab, device)
-    sampled, num_sampled = tv(target_logits, token_ids, parents, num_nodes, greedy=True)
+    sampled, num_sampled = sampled_verify(
+        tv, target_logits, token_ids, parents, num_nodes, greedy=True
+    )
 
     out_lists, num_accepted = _reference_runs(
         target_logits, token_ids, parents, num_nodes, greedy=True
@@ -309,7 +315,8 @@ def test_builder_partial_tree_wide_buffer_verifies_losslessly():
 
         target_logits = torch.randn(1, 1 + B, vocab, device="cuda")
         tv = TreeVerifier(1, B, vocab, torch.device("cuda"))
-        sampled, num_sampled = tv(
+        sampled, num_sampled = sampled_verify(
+            tv,
             target_logits,
             tree.token_ids[r : r + 1],
             tree.parents[r : r + 1],
@@ -356,7 +363,8 @@ def test_tree_verifier_matches_reference_sampling(device):
     seeds = torch.arange(num_reqs, dtype=torch.long, device=device) + 4000
 
     tv = TreeVerifier(num_reqs, B, vocab, device)
-    sampled, num_sampled = tv(
+    sampled, num_sampled = sampled_verify(
+        tv,
         target_logits,
         token_ids,
         parents,
@@ -403,7 +411,8 @@ def test_tree_verifier_t0_argmax_invariant(device):
     cases: list[_SamplingParams] = [{}, {"top_k": 5, "top_p": 0.92}]
     tv = TreeVerifier(num_reqs, B, vocab, device)
     for sampling in cases:
-        sampled, num_sampled = tv(
+        sampled, num_sampled = sampled_verify(
+            tv,
             target_logits,
             token_ids,
             parents,
@@ -472,7 +481,9 @@ def test_tree_verifier_chain_equals_greedy_walk_t0(device):
     target_logits = torch.randn(num_reqs, 1 + B, vocab, device=device)
 
     tv = TreeVerifier(num_reqs, B, vocab, device)
-    sampled, num_sampled = tv(target_logits, token_ids, parents, num_nodes, greedy=True)
+    sampled, num_sampled = sampled_verify(
+        tv, target_logits, token_ids, parents, num_nodes, greedy=True
+    )
 
     for r in range(num_reqs):
         # DFlash2 greedy walk, re-derived without any tree machinery.
@@ -516,7 +527,9 @@ def test_tree_verifier_stops_and_masks_early_done_requests(device):
     target_logits = torch.stack([logits0, logits1], dim=0)
 
     tv = TreeVerifier(num_reqs, B, vocab, device)
-    sampled, num_sampled = tv(target_logits, token_ids, parents, num_nodes, greedy=True)
+    sampled, num_sampled = sampled_verify(
+        tv, target_logits, token_ids, parents, num_nodes, greedy=True
+    )
     assert int(num_sampled[0].item()) == 1
     assert sampled[0, 0].item() == 7
     # Request 0 stops at depth 0: no later column of its row is written.

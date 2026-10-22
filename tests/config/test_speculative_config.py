@@ -59,7 +59,7 @@ def test_chain_verification_keeps_the_drafter_reservations():
     assert not chain.use_tree()
     assert chain.max_num_new_slots_for_drafting == 0
     assert chain.num_draft_rows_per_req == K
-    assert chain.get_num_draft_tokens() == K
+    assert chain.tree_nodes_max == 0
     assert chain.tree_decode_width == 0
     tree = _build()
     assert tree.max_num_new_slots_for_drafting == tree.max_tree_budget != K
@@ -137,14 +137,16 @@ def test_tree_rejects_draft_without_hf_config():
         _build(draft_model_config=draft)
 
 
-def test_tree_get_num_draft_tokens():
+def test_tree_nodes_max_tracks_the_s_scaled_budget():
     cfg = _build()
     cfg.tree_budget = 32
-    assert cfg.get_num_draft_tokens() == 32
+    assert cfg.tree_nodes_max == 32
     cfg.tree_s = 0.5
-    assert cfg.get_num_draft_tokens() == 16
+    assert cfg.tree_nodes_max == 16
+    # No explicit budget: the tree resolves from the allocation ceiling,
+    # still s-scaled.
     cfg.tree_budget = None
-    assert cfg.get_num_draft_tokens() == 15
+    assert cfg.tree_nodes_max == 32
 
 
 def test_tree_nodes_ceiling_must_not_exceed_max_tree_budget():

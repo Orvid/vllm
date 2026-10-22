@@ -6,6 +6,9 @@ The tree verify block emits, per request, one token per chain depth (the
 accepted path + the terminal/resampled token). A ``logprobs`` request used to
 raise NotImplementedError inside the worker on the first verify step (killing
 the engine); these tests pin the fix: per-emitted-token logprobs gathered
+
+
+
 from the fully processed distribution at the row each token was actually
 drawn from.
 
@@ -22,6 +25,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import sampled_verify
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.model_runner import _tree_logprobs
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
@@ -49,8 +53,8 @@ def test_df2t_tree_logprobs_matches_reference(device):
     target_logits = torch.randn(R, 1 + B, V, generator=g, device=device) * 0.9
     token_ids, parents, num_nodes = _chain_tree(R, B, device)
     verifier = TreeVerifier(R, B, V, device)
-    sampled, num_sampled = verifier(
-        target_logits, token_ids, parents, num_nodes, greedy=True
+    sampled, num_sampled = sampled_verify(
+        verifier, target_logits, token_ids, parents, num_nodes, greedy=True
     )
     acc = verifier.accepted_arenas
 
@@ -112,8 +116,8 @@ def test_df2t_tree_logprobs_none_when_unrequested(device):
     target_logits = torch.randn(R, 1 + B, V, device=device)
     token_ids, parents, num_nodes = _chain_tree(R, B, device)
     verifier = TreeVerifier(R, B, V, device)
-    sampled, num_sampled = verifier(
-        target_logits, token_ids, parents, num_nodes, greedy=True
+    sampled, num_sampled = sampled_verify(
+        verifier, target_logits, token_ids, parents, num_nodes, greedy=True
     )
     processed = target_logits.reshape(-1, V)
     acc = verifier.accepted_arenas

@@ -13,7 +13,7 @@ from vllm.v1.worker.gpu.async_utils import async_copy_to_np
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
+    pass
 
 logger = init_logger(__name__)
 
@@ -63,7 +63,6 @@ class DraftTokensHandler:
         # Per-request stashed tree (parallel to req_ids), or None for the plain
         # draft-token path. Trees ride along with the token ids into the
         # scheduler for the next-step verify.
-        self.trees: list[StashedTree | None] | None = None
         # Batched worker->scheduler tree carry. ``self._tree_packed_np`` holds
         # one step's whole tree batch (packed ``[R, 4 * W + 1]`` int64 rows:
         # tokens | depths | parents | words | num_nodes) staged by one async
@@ -88,13 +87,11 @@ class DraftTokensHandler:
         self,
         input_batch: InputBatch,
         draft_tokens: torch.Tensor,
-        trees: "list[TreeDraft | None] | None" = None,
         tree_packed: torch.Tensor | None = None,
         allow_pending_overwrite: bool = False,
     ) -> None:
         self.req_ids = input_batch.req_ids
         self.num_draft_tokens = draft_tokens.shape[1]
-        self.trees = None
         if tree_packed is not None:
             if self._tree_pending and not allow_pending_overwrite:
                 # A real serving step staging a second stash before the prior
@@ -120,19 +117,6 @@ class DraftTokensHandler:
                 # Warmup/capture re-stash: mark this stash throwaway so any
                 # later real step abandons it rather than failing the guard.
                 self._tree_throwaway = True
-        elif trees is not None:
-            if len(trees) != len(self.req_ids):
-                raise ValueError(
-                    f"trees length ({len(trees)}) does not match req_ids "
-                    f"({len(self.req_ids)}); per-request trees must be ordered in "
-                    "parallel to the batch requests."
-                )
-            self.trees = [t.to_lists() if t is not None else None for t in trees]
-            # A direct-list payload has no pending async batch; a leftover stash
-            # (step N's trees never taken) is abandoned, never served stale.
-            self._tree_pending = False
-            self._tree_throwaway = False
-            self._tree_packed_np = None
         else:
             # No host tree payload this step.
             self._tree_pending = False
@@ -195,7 +179,7 @@ class DraftTokensHandler:
         returns nothing and a later step cannot collide with it.
         """
         if not self._tree_pending:
-            return self.trees
+            return None
         self.copy_event.synchronize()
         packed = self._tree_packed_np
         assert packed is not None, "a pending tree stash must have staged rows"

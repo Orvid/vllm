@@ -9,10 +9,14 @@ from typing import Any
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    build_tree_naive,
+)
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.v1.worker.gpu.spec_decode import init_speculator
+from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
 
 ARCH = "DFlash2DraftModel"
 
@@ -44,6 +48,32 @@ def _fake_draft_model_config() -> SimpleNamespace:
         verify_with_parallel_config=lambda *_: None,
         compute_hash=lambda: "draft-hash",
     )
+
+
+def _latest_drafts(spec, num_reqs: int | None = None):
+    """Per-request TreeDraft views of the last tree build (test-only read of
+    the selector's persistent buffers)."""
+    if spec._last_tree is None:
+        return None
+    n = spec._last_tree.token_ids.shape[0] if num_reqs is None else num_reqs
+    if n > spec._last_built_rows:
+        raise RuntimeError(
+            "tree read would over-read the last tree build: "
+            f"{n} requests but only {spec._last_built_rows} rows were built; "
+            "draft/tree timing diverged."
+        )
+    s = spec.tree_selector
+    return [
+        TreeDraft(
+            token_ids=s.token_ids[i],
+            depths=s.depths[i],
+            parents=s.parents[i],
+            arena=s.arena[i],
+            words=s.words[i],
+            num_nodes=s.num_nodes[i : i + 1],
+        )
+        for i in range(n)
+    ]
 
 
 def _fake_vllm_config(tree_budget: int | None = None, tree_s: float = 1.0) -> Any:
@@ -224,7 +254,6 @@ def test_generate_draft_builds_tree_and_draft_tokens() -> None:
     from types import SimpleNamespace
 
     from vllm.v1.worker.gpu.spec_decode.tree.speculator import TreeSpeculatorMixin
-    from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import build_tree_naive
 
     torch.manual_seed(0)
     spec = init_speculator(_fake_vllm_config(), torch.device("cuda"), _req_states())
@@ -259,7 +288,7 @@ def test_generate_draft_builds_tree_and_draft_tokens() -> None:
     spec._generate_draft(num_reqs, num_reqs * steps, {}, {}, None)
 
     # latest_tree_drafts exposes one TreeDraft per request with real nodes.
-    drafts = spec.latest_tree_drafts
+    drafts = _latest_drafts(spec)
     assert drafts is not None and len(drafts) == num_reqs
     assert all(d is not None for d in drafts)
 
@@ -346,7 +375,7 @@ def test_generate_draft_budget_below_num_spec_degrades_not_crashes() -> None:
 
     spec._generate_draft(num_reqs, num_reqs * steps, {}, {}, None)
 
-    drafts = spec.latest_tree_drafts
+    drafts = _latest_drafts(spec)
     assert drafts is not None and len(drafts) == num_reqs
     # The degraded shape (L, B) = (nodes_max, nodes_max) caps the tree depth at
     # the budget; each request emits exactly nodes_max nodes with depth <= B.
@@ -361,7 +390,7 @@ def test_generate_draft_budget_below_num_spec_degrades_not_crashes() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_get_latest_tree_drafts_fails_closed_on_over_read() -> None:
+def test_latest_tree_drafts_fails_closed_on_over_read() -> None:
     """Requesting more trees than the last build wrote must fail closed.
 
     ``get_latest_tree_drafts(num_reqs)`` reads the persistent TreeBuilder
@@ -393,19 +422,19 @@ def test_get_latest_tree_drafts_fails_closed_on_over_read() -> None:
     )
 
     # No build yet: nothing to read, None (not an over-read).
-    assert spec.latest_tree_drafts is None
+    assert _latest_drafts(spec) is None
 
     spec._generate_draft(num_reqs, num_reqs * steps, {}, {}, None)
     assert spec._last_built_rows == num_reqs
-    assert spec.get_latest_tree_drafts(num_reqs) is not None
+    assert _latest_drafts(spec, num_reqs) is not None
     with pytest.raises(RuntimeError, match="over-read"):
-        spec.get_latest_tree_drafts(num_reqs + 1)
+        _latest_drafts(spec, num_reqs + 1)
 
     # A replayed drafter graph reports its own width.
     spec._mark_draft_graph_built(1)
     assert spec._last_built_rows == 1
     with pytest.raises(RuntimeError, match="over-read"):
-        spec.get_latest_tree_drafts(num_reqs)
+        _latest_drafts(spec, num_reqs)
 
 
 def _tree_speculator_with_seams() -> Any:
@@ -465,4 +494,4 @@ def test_tree_speculator_dummy_path_runs_the_plain_drafter() -> None:
     # The chain tail ran (its draft-token write is the plain path's), and the
     # tree read should see no build.
     assert spec._last_built_rows == 0
-    assert spec.latest_tree_drafts is None
+    assert _latest_drafts(spec) is None

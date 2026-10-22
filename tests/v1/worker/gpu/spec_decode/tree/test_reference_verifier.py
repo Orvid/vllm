@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the brute-force traversal verifier reference.
 
+
 Traversal draws one token per depth from the fully processed target
 distribution at the current row, descends iff it is a child of the current
 node, and otherwise emits it and stops (leaf/bonus included). These tests pin
@@ -15,10 +16,12 @@ from typing import TypedDict
 
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    build_tree_naive,
+)
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     tree_verify_reference,
 )
-from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import build_tree_naive
 
 
 def test_reference_verifier_not_in_runtime_package():
