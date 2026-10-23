@@ -58,7 +58,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
-from vllm.v1.worker.gpu.spec_decode.tree.indexed import tree_indexer_logits
+from vllm.v1.attention.ops.tree_indexed import tree_indexer_logits
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)

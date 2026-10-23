@@ -43,15 +43,15 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops.tree_indexed import (
+    apply_tree_compressed_slots,
+    apply_tree_row_seq_lens,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
     KVCacheSpec,
     MLAAttentionSpec,
-)
-from vllm.v1.worker.gpu.spec_decode.tree.indexed import (
-    apply_tree_compressed_slots,
-    apply_tree_row_seq_lens,
 )
 
 logger = init_logger(__name__)

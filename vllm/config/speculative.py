@@ -2007,7 +2007,7 @@ class SpeculativeConfig:
         """Compression ratios whose entries a tree can complete inside itself
         and so keeps in per-node scratch entries. A tree rarely completes an
         entry of a larger ratio; when one would, its walk stops short of the
-        completing depth (see ``tree.indexed.tree_accept_depth_cap``)."""
+        completing depth (see ``tree_indexed.tree_accept_depth_cap``)."""
         return tuple(r for r in self.tree_compress_ratios if r <= 8)
 
     @property

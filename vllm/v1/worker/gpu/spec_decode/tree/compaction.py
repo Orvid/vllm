@@ -433,7 +433,7 @@ class TreeKVCompaction:
                 every slot's scales).
             scratch_ratios: Compression ratios whose in-tree entries a tree
                 keeps in per-node scratch entries (see
-                ``tree.indexed.tree_scratch_entry``); their groups move the
+                ``tree_indexed.tree_scratch_entry``); their groups move the
                 accepted boundary entries to their canonical entries.
             max_nodes: The tree node budget the scratch entries are based on.
 

@@ -36,13 +36,13 @@ from vllm.v1.attention.backends.mla.compressor_utils import (
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.flashmla import FlashMLASchedMeta, get_mla_metadata
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
+from vllm.v1.attention.ops.tree_indexed import fill_tree_window_indices
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
     get_kv_quant_mode,
 )
-from vllm.v1.worker.gpu.spec_decode.tree.indexed import fill_tree_window_indices
 
 # DeepseekV4 decode layer types, keyed by compress_ratio. Each type has a distinct
 # (topk, extra_topk, extra_page_block_size) config, so they cannot share a
@@ -680,16 +680,16 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     fill_tree_window_indices(
                         decode_swa_indices,
                         self.decode_swa_lens,
-                        self.window_size,
+                        tree_verify,
+                        num_decode_tokens,
+                        slot_mapping,
                         query_start_loc,
                         seq_lens,
                         token_to_req_indices,
-                        is_valid_token,
-                        tree_verify,
                         block_table,
                         self.block_size,
-                        num_tokens=num_decode_tokens,
-                        token_offset=0,
+                        self.window_size,
+                        replay_start,
                     )
             else:
                 _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(

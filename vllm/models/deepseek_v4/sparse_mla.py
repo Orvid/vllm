@@ -29,11 +29,11 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.v1.worker.gpu.spec_decode.tree.indexed import (
+from vllm.v1.attention.ops.tree_indexed import (
     apply_tree_compressed_slots,
     remap_tree_compressed_indices,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 # Pad C128A topk width to this alignment. 128 covers both h_q=64 (B_TOPK=64) and
 # h_q=128 (B_TOPK=128). FlashMLA decode asserts extra_topk % B_TOPK == 0;

@@ -71,6 +71,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
+from vllm.v1.attention.ops.tree_indexed import tree_accept_depth_cap
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -189,7 +190,6 @@ from vllm.v1.worker.gpu.spec_decode.tree.compaction import (
     tree_kv_segments,
 )
 from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
-from vllm.v1.worker.gpu.spec_decode.tree.indexed import tree_accept_depth_cap
 from vllm.v1.worker.gpu.spec_decode.tree.mixers import TreeRecurrentLayers
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
     TreeBatch,

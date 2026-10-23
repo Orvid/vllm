@@ -12,14 +12,14 @@ from vllm.models.deepseek_v4.common.ops.fused_compress_quant_cache import (
 from vllm.models.deepseek_v4.common.ops.tree_compress import (
     tree_compress_norm_rope_store,
 )
-from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
-from vllm.v1.worker.gpu.spec_decode.tree.indexed import (
+from vllm.v1.attention.ops.tree_indexed import (
     apply_tree_compressed_slots,
     fill_tree_window_indices,
     remap_tree_compressed_indices,
     tree_accept_depth_cap,
     tree_indexer_logits,
 )
+from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
