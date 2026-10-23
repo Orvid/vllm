@@ -12,9 +12,10 @@ offline Qwen3-0.6B + tree drafter, reads the spec-decode counters, and asserts
 the acceptance length is materially above that floor, plus a T=0 losslessness
 check (df2t output == the plain target's greedy walk) over the whole batch.
 
-Exact T=0 token parity is checked on the flex vehicle: in bf16 the target's
-own greedy walk flips on one-ulp logit ties with batch shape (even without
-speculative decoding), so the parity check runs fp32 on the flex vehicle.
+    Exact T=0 token parity is checked on the flex vehicle: the flex
+    ``mask_mod`` machinery computes the tree apportionment and the plain causal
+    run with the same kernel, so one-ulp bf16 tie flips cancel between the two
+    runs (on FA they did not, and the parity check needed fp32).
 """
 
 import gc

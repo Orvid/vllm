@@ -842,6 +842,9 @@ class FlexAttentionMetadata:
 
 class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    # The builder derives the tree-verify mask from the step's
+    # TreeVerifyContext and bakes it into the metadata (no runner staging).
+    supports_tree_verify: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -934,6 +937,31 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 vllm_config, Attention, self.layer_names
             )
             self.custom_logical_mask_mod = self._maybe_get_custom_mask_mod(layers)
+
+        # Tree verification: persistent pools for the verify rows' ancestor
+        # words / anchor lengths / node depths, derived per step from the
+        # TreeVerifyContext, and the cached mask closure per (width, window).
+        # The closure and pool addresses are stable across steps (torch
+        # compile guards on the captured tensors' identity and shape), so no
+        # per-step recompile happens under full CUDA graphs.
+        spec_config = vllm_config.speculative_config
+        self._tree_mask_c: torch.Tensor | None = None
+        self._tree_mask_words: torch.Tensor | None = None
+        self._tree_mask_depths: torch.Tensor | None = None
+        self._tree_flex_masks: dict[
+            tuple[int, int | None, int], tuple[Callable, BlockSparsityHint]
+        ] = {}
+        if spec_config is not None and spec_config.use_tree():
+            w = spec_config.num_draft_rows_per_req
+            self._tree_mask_c = torch.empty(
+                max_num_seqs, dtype=torch.int32, device=device
+            )
+            self._tree_mask_words = torch.zeros(
+                max_num_seqs, w, dtype=torch.int64, device=device
+            )
+            self._tree_mask_depths = torch.zeros(
+                max_num_seqs, w, dtype=torch.int32, device=device
+            )
 
     @staticmethod
     def _get_block_sizes(
@@ -1097,9 +1125,46 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 logical_mask_mod = self.custom_logical_mask_mod
             sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
 
+        block_sparsity_hint: BlockSparsityHint | None = None
+        tree = common_attn_metadata.tree_verify
+        if tree is not None and self._tree_mask_c is not None:
+            from vllm.v1.worker.gpu.spec_decode.tree.attention import (
+                build_flex_tree_mask,
+                fill_flex_mask_inputs_from_verify_context,
+            )
+
+            assert self._tree_mask_words is not None
+            assert self._tree_mask_depths is not None
+            fill_flex_mask_inputs_from_verify_context(
+                self._tree_mask_words,
+                self._tree_mask_c,
+                self._tree_mask_depths,
+                tree,
+                num_reqs,
+                common_attn_metadata.positions,
+                query_start_loc,
+            )
+            window = getattr(self.kv_cache_spec, "sliding_window", None)
+            w = self._tree_mask_words.shape[1]
+            key = (w, window, id(self.persistent_doc_ids))
+            cached = self._tree_flex_masks.get(key)
+            if cached is None:
+                cached = build_flex_tree_mask(
+                    self._tree_mask_c.shape[0],
+                    self._tree_mask_c,
+                    self._tree_mask_words,
+                    w,
+                    self.persistent_doc_ids,
+                    window=window,
+                    depths=self._tree_mask_depths if window is not None else None,
+                )
+                self._tree_flex_masks[key] = cached
+            logical_mask_mod, block_sparsity_hint = cached
+
         out = FlexAttentionMetadata(
             causal=common_attn_metadata.causal,
             logical_mask_mod=logical_mask_mod,
+            block_sparsity_hint=block_sparsity_hint,
             sliding_window=sliding_window,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,

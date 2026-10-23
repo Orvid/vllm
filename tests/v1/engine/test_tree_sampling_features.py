@@ -11,11 +11,14 @@ distribution deviates from the chain they are supposed to reproduce. This suite
 pins the fix: a tree request with these features active produces the SAME token
 stream as the plain (non-speculative) target run with the same parameters.
 
-Exact token parity is only a valid oracle in fp32 (in bf16 the target's own
-decoder flips on one-ulp logit ties with batch shape), so the parity runs use
-the fp32 flex vehicle. T=0 removes the RNG from the comparison; T>0
-distribution-parity of the processed rows is pinned at the kernel level in
-``tests/v1/worker/gpu/spec_decode/tree/test_df2t_tree_sampling.py``.
+    Exact token parity is only a valid oracle when both runs share the same
+    attention kernel, so the parity runs use the flex vehicle: the flex
+    ``mask_mod`` machinery computes the tree apportionment and the plain causal
+    run with the same kernel, unlike FA (where the tree verify step flips
+    near-ties at bf16 and previously forced an fp32 comparison). T=0 removes
+    the RNG from the comparison; T>0 distribution-parity of the processed rows
+    is pinned at the kernel level in
+    ``tests/v1/worker/gpu/spec_decode/tree/test_df2t_tree_sampling.py``.
 """
 
 import gc

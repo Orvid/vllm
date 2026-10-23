@@ -22,6 +22,7 @@ from vllm.v1.attention.backends.flex_attention import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
     from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
         TreeBatch,
         TreeDraft,
@@ -55,6 +56,89 @@ def _fill_tree_mask_kernel(
     tl.store(words_out_ptr + r * OUT_W + cols, words, mask=out)
     tl.store(depths_out_ptr + r * OUT_W + cols, depths.to(tl.int32), mask=out)
     tl.store(c_out_ptr + r, c.to(tl.int32))
+
+
+@triton.jit
+def _flex_mask_inputs_from_context_kernel(
+    row_parent_ptr,  # [max_tokens] int32 per-row parent arena (-1 = anchor child)
+    row_depth_ptr,  # [max_tokens] int32 per-row depth
+    positions_ptr,  # [max_tokens] int64 anchor positions (= context length)
+    widths_ptr,  # [num_reqs] int32 per-request tree width (0 = no tree)
+    qsl_ptr,  # [num_reqs + 1] int32 row offsets
+    c_out_ptr,  # [max_num_reqs] int32
+    words_out_ptr,  # [max_num_reqs, W] int64 (row stride W)
+    depths_out_ptr,  # [max_num_reqs, W] int32 (row stride W)
+    W,
+):
+    """Fill the persistent flex-tree mask pools from the TreeVerifyContext.
+
+    One program per request derives, per node arena ``j`` of the request's
+    verify block: the anchor context length ``C`` (the anchor row's
+    position), the ancestor-or-self word (``1 << j`` or-ed with the parent
+    arena's word — parents precede children), and the node's depth. Rows
+    past a request's tree width are zeroed.
+    """
+    r = tl.program_id(0).to(tl.int64)
+    q0 = tl.load(qsl_ptr + r)
+    c = tl.load(positions_ptr + q0)
+    tl.store(c_out_ptr + r, c.to(tl.int32))
+    w = tl.load(widths_ptr + r)
+    base = r * W
+    one = tl.full((), 1, tl.int64)
+    for j in tl.range(0, W):
+        if j < w:
+            # row_parent holds absolute row ids: the anchor (q0) or a parent
+            # node (q0 + 1 + its arena); parents precede children, so the
+            # parent's word is already stored.
+            p = tl.load(row_parent_ptr + q0 + 1 + j)
+            pa = p - q0 - 1
+            parent = tl.load(
+                words_out_ptr + base + pa, mask=(p >= 0) & (pa >= 0), other=0
+            )
+            word = parent | (one << j)
+            tl.store(words_out_ptr + base + j, word)
+            tl.store(
+                depths_out_ptr + base + j, tl.load(row_depth_ptr + q0 + 1 + j)
+            )
+        else:
+            tl.store(words_out_ptr + base + j, 0)
+            tl.store(depths_out_ptr + base + j, 0)
+
+
+def fill_flex_mask_inputs_from_verify_context(
+    words_out: torch.Tensor,
+    c_per_req_out: torch.Tensor,
+    depths_out: torch.Tensor,
+    tree_ctx: "TreeVerifyContext",
+    num_reqs: int,
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> None:
+    """Fill the persistent flex-tree mask pools from the step's tree context.
+
+    ``words_out``/``depths_out`` rows past ``num_reqs`` are zeroed so a
+    captured closure never reads stale data; the rest derive from the
+    context's per-row parents/depths and the anchor positions.
+    """
+    words_out.zero_()
+    depths_out.zero_()
+    if num_reqs == 0:
+        c_per_req_out.zero_()
+        return
+    W = words_out.shape[1]
+    _flex_mask_inputs_from_context_kernel[(num_reqs,)](
+        tree_ctx.row_parent,
+        tree_ctx.row_depth,
+        positions,
+        tree_ctx.tree_width,
+        query_start_loc,
+        c_per_req_out,
+        words_out,
+        depths_out,
+        W,
+    )
+    if c_per_req_out.numel() > num_reqs:
+        c_per_req_out[num_reqs:].zero_()
 
 
 def fill_tree_mask_inputs_batched(
