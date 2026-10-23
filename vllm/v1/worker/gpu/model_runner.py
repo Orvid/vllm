@@ -226,7 +226,6 @@ def _tree_ensure_staged(
     use_tree: bool,
     num_draft_tokens: int,
     trees_staged: bool,
-    in_kernel_warmup: bool = False,
 ) -> None:
     """Fail closed when a tree decode batch schedules drafts without trees.
 
@@ -241,12 +240,8 @@ def _tree_ensure_staged(
     fires for a TREE-enabled tree verification (``use_tree()``), so chain methods
     (eagle/dflash, and tree-off verification) that reject with real draft_logits are
     untouched.
-
-    ``in_kernel_warmup`` suppresses the guard during the mock prefill/decode
-    kernel-warmup steps (gpu/warmup.py), which intentionally schedule draft
-    tokens without a stashed tree and whose sampled output is discarded.
     """
-    if use_tree and num_draft_tokens > 0 and not trees_staged and not in_kernel_warmup:
+    if use_tree and num_draft_tokens > 0 and not trees_staged:
         raise RuntimeError(
             "tree decode batch scheduled draft tokens but carried no stashed "
             "tree (the tree was dropped), so the tree-verify mask/rows have no "
@@ -602,11 +597,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._tree_store: torch.Tensor | None = None
         self._tree_step_attn_metadata: Any = None
         self._tree_valid = np.zeros(self.max_num_reqs, dtype=bool)
-        # Set by the kernel-warmup path (gpu/warmup.py) for the duration of its
-        # mock prefill/decode steps: those schedule draft tokens without any
-        # stashed tree, so tree guards that would otherwise fire on a real
-        # dropped-tree batch must stay silent there.
-        self._kernel_warmup = False
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
@@ -2335,9 +2325,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         self._tree_store[input_batch.idx_mapping] = tree_packed
         self._tree_valid[input_batch.idx_mapping_np] = True
-        if self._tree_width_ctl is not None and not getattr(
-            self, "_kernel_warmup", False
-        ):
+        if self._tree_width_ctl is not None:
             selector = self.speculator.tree_selector  # type: ignore[union-attr]
             self._tree_width_ctl.record_trees(
                 input_batch.idx_mapping,
@@ -2362,17 +2350,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         scheduled = num_draft_tokens_per_req > 0
         if not scheduled.any():
             return None
-        if not self._kernel_warmup:
-            missing = scheduled & ~self._tree_valid[idx_mapping_np]
-            if missing.any():
-                raise RuntimeError(
-                    "tree decode batch scheduled draft tokens for requests "
-                    f"{[r for r, m in zip(req_ids, missing) if m]} that have no "
-                    "drafted tree; refusing to verify drafts without a tree."
-                )
-        assert self._tree_store is not None or self._kernel_warmup
-        if self._tree_store is None:
-            return None
+        missing = scheduled & ~self._tree_valid[idx_mapping_np]
+        if missing.any():
+            raise RuntimeError(
+                "tree decode batch scheduled draft tokens for requests "
+                f"{[r for r, m in zip(req_ids, missing) if m]} that have no "
+                "drafted tree; refusing to verify drafts without a tree."
+            )
+        assert self._tree_store is not None
         return TreeBatch.from_store(
             self._tree_store, idx_mapping, num_draft_tokens_per_req
         )
@@ -2490,7 +2475,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 use_tree=self.speculative_config.use_tree(),
                 num_draft_tokens=input_batch.num_draft_tokens,
                 trees_staged=input_batch.tree_batch is not None,
-                in_kernel_warmup=self._kernel_warmup,
             )
             assert self.rejection_sampler is not None
             assert self.speculator is not None
@@ -2827,7 +2811,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (
             self._tree_width_ctl is not None
             and tree_batch is not None
-            and not self._kernel_warmup
         ):
             self._tree_width_ctl.observe(
                 input_batch.idx_mapping,
@@ -3581,10 +3564,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 tree_packed=(
                     tree_packed if input_batch.has_structured_output_reqs else None
                 ),
-                # Kernel warmup stages draft trees step after step with no
-                # take_draft_token_ids in between (its drafts are discarded),
-                # so the pending-stash guard must not fire there.
-                allow_pending_overwrite=self._kernel_warmup,
             )
             tree_widths = None
             if self._tree_pp_widths is not None:

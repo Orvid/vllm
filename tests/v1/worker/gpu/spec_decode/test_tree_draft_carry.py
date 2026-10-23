@@ -189,11 +189,12 @@ def test_tree_draft_stash_overwrite_before_take_raises():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_tree_draft_throwaway_warmup_stash_is_abandoned():
-    """Warmup/graph-capture stages trees step after step with no take (its
-    drafts are discarded). The leftover throwaway stash must be abandoned by
-    the first real serving step — not tripping the take-ordering guard and
-    never served stale — while a real-serving take-skip still raises."""
+def test_tree_draft_restash_before_take_always_raises():
+    """Re-stashing before a take is fail-closed in every phase: the pinned
+    buffer is single-buffered, so silently overwriting the pending stash
+    would hand step N+1's trees to step N. Kernel warmup no longer stages
+    through this handler (its trees flow through the device store), so there
+    is no throwaway carve-out."""
     h = DraftTokensHandler()
     batch = SimpleNamespace(req_ids=["a"], has_structured_output_reqs=False)
     nt = torch.zeros(1, 1, device="cuda", dtype=torch.long)
@@ -201,19 +202,18 @@ def test_tree_draft_throwaway_warmup_stash_is_abandoned():
     def _arrays(tok: int):
         return _packed([_tree_with_token(tok, "cuda")])
 
-    # Two warmup stages (no take in between) — legal.
-    h.set_draft_tokens(batch, nt, tree_packed=_arrays(1), allow_pending_overwrite=True)
-    h.set_draft_tokens(batch, nt, tree_packed=_arrays(2), allow_pending_overwrite=True)
-    # First real serving step: the leftover throwaway stash is abandoned, and
-    # the real stash is served instead.
+    h.set_draft_tokens(batch, nt, tree_packed=_arrays(1))
+    with pytest.raises(RuntimeError, match="never taken"):
+        h.set_draft_tokens(batch, nt, tree_packed=_arrays(2))
+    # The first stash is still intact; consuming it succeeds normally.
+    res = h.get_draft_tokens()
+    assert res is not None
+    assert res.spec_tree_draft[0].token_ids == [1]  # type: ignore[index]
+    # And the normal set -> take -> set -> take cycle stays legal.
     h.set_draft_tokens(batch, nt, tree_packed=_arrays(3))
     res = h.get_draft_tokens()
     assert res is not None
     assert res.spec_tree_draft[0].token_ids == [3]  # type: ignore[index]
-    # A real-serving re-stash before the take still fails closed.
-    h.set_draft_tokens(batch, nt, tree_packed=_arrays(4))
-    with pytest.raises(RuntimeError, match="never taken"):
-        h.set_draft_tokens(batch, nt, tree_packed=_arrays(5))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
