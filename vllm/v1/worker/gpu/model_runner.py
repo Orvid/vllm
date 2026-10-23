@@ -313,7 +313,9 @@ def _tree_logprobs(
     total = int(ns.sum())
     if total == 0:
         return None
-    row_offset = torch.where(accepted_arenas >= 0, accepted_arenas + 1, 0)
+    row_offset = torch.where(
+        accepted_arenas[:num_reqs] >= 0, accepted_arenas[:num_reqs] + 1, 0
+    )
     row_idx = (
         torch.tensor(cu_np[:num_reqs], dtype=torch.int64, device=device)[:, None]
         + row_offset
@@ -2537,8 +2539,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         spec = self.speculative_config
         if spec is None:
             return 1
-        nodes_max = spec.tree_nodes_max
-        return min(nodes_max, spec.max_tree_depth)
+        depth = spec.max_tree_depth
+        if depth is None:
+            return 1
+        return min(spec.tree_nodes_max, depth)
 
     def _reserve_tree_compaction(self) -> None:
         """Reserve the tree compaction buffers inside the memory-profiling pass.

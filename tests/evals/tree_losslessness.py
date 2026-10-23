@@ -38,6 +38,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import sampled_verify
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import _processed
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.tree.selection.df2t import TreeBuilder
@@ -201,7 +202,8 @@ def _decode(
             )
             ctx += num_sampled.to(torch.long)
         else:
-            sampled, num_sampled = verifier(
+            sampled, num_sampled = sampled_verify(
+                verifier,
                 target,
                 token_ids,
                 parents,
