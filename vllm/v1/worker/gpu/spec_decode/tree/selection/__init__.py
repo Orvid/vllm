@@ -15,6 +15,9 @@ import torch
 
 from vllm.config import SpeculativeConfig
 from vllm.v1.worker.gpu.spec_decode.tree.selection.df2t import TreeBuilder
+from vllm.v1.worker.gpu.spec_decode.tree.selection.layout import packed_row_width
+
+__all__ = ["make_tree_selector", "packed_row_width"]
 
 
 def make_tree_selector(

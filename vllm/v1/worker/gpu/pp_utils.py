@@ -243,36 +243,35 @@ class PPHandler:
                 send, src=self.last_rank, group=self.broadcast_group
             )
             if self.tree_packed_width:
+                relay = torch.empty(
+                    send.shape[0],
+                    self.tree_packed_width + 1,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
                 if tree_packed is None:
-                    trees = send.new_zeros(send.shape[0], self.tree_packed_width)
+                    relay[:, : self.tree_packed_width].zero_()
                 else:
                     # A copy: the selector rewrites its buffer next step.
-                    trees = tree_packed.to(torch.int64, copy=True)
+                    relay[:, : self.tree_packed_width].copy_(tree_packed)
                     tree_packed.record_stream(self.broadcast_stream)
-                torch.distributed.broadcast(
-                    trees, src=self.last_rank, group=self.broadcast_group
-                )
                 if tree_widths is None:
                     # 0: the full width (no adaptive width).
-                    widths = send.new_zeros(send.shape[0])
+                    relay[:, -1].zero_()
                 else:
-                    widths = torch.from_numpy(tree_widths.astype(np.int64)).to(
-                        self.device
-                    )
+                    relay[:, -1] = torch.from_numpy(
+                        tree_widths.astype(np.int64)
+                    ).to(self.device)
                 torch.distributed.broadcast(
-                    widths, src=self.last_rank, group=self.broadcast_group
+                    relay, src=self.last_rank, group=self.broadcast_group
                 )
 
-    def receive(
-        self, input_batch: InputBatch, tree_anchors: torch.Tensor | None = None
-    ) -> bool:
+    def receive(self, input_batch: InputBatch) -> bool:
         """Returns True iff sampled tokens need to be gathered from *all*
         requests in the batch.
 
         Args:
             input_batch: This step's batch.
-            tree_anchors: ``[num_reqs]`` anchor positions of this step's tree
-                verify (when it verified trees).
 
         """
         assert not self.is_last_rank
@@ -302,16 +301,19 @@ class PPHandler:
                 combined, src=self.last_rank, group=self.broadcast_group
             )
             accepted_arenas = None
+            tree_anchors = None
             if self.tree_arena_width:
-                accepted_arenas = torch.empty(
+                relay = torch.empty(
                     num_reqs,
-                    self.tree_arena_width,
+                    self.tree_arena_width + 1,
                     dtype=torch.int64,
                     device=self.device,
                 )
                 torch.distributed.broadcast(
-                    accepted_arenas, src=self.last_rank, group=self.broadcast_group
+                    relay, src=self.last_rank, group=self.broadcast_group
                 )
+                accepted_arenas = relay[:, : self.tree_arena_width]
+                tree_anchors = relay[:, -1]
             draft_tokens = None
             tree_packed = None
             tree_widths = None
@@ -326,25 +328,21 @@ class PPHandler:
                     draft_tokens, src=self.last_rank, group=self.broadcast_group
                 )
                 if self.tree_packed_width:
-                    tree_packed = torch.empty(
+                    relay = torch.empty(
                         num_reqs,
-                        self.tree_packed_width,
+                        self.tree_packed_width + 1,
                         dtype=torch.int64,
                         device=self.device,
                     )
                     torch.distributed.broadcast(
-                        tree_packed, src=self.last_rank, group=self.broadcast_group
+                        relay, src=self.last_rank, group=self.broadcast_group
                     )
-                    widths = torch.empty(
-                        num_reqs, dtype=torch.int64, device=self.device
-                    )
-                    torch.distributed.broadcast(
-                        widths, src=self.last_rank, group=self.broadcast_group
-                    )
+                    tree_packed = relay[:, : self.tree_packed_width]
                     tree_widths = torch.empty(
                         num_reqs, dtype=torch.int64, pin_memory=True
                     )
-                    tree_widths.copy_(widths, non_blocking=True)
+                    # Async D2H of the widths column, behind the lane event.
+                    tree_widths.copy_(relay[:, -1], non_blocking=True)
             event = self.broadcast_stream.record_event()
             num_sampled, num_rejected = combined.unbind(dim=0)
             # Must record_stream since these were allocated on broadcast stream but
@@ -379,9 +377,11 @@ class PPHandler:
         num_rejected: torch.Tensor,
         input_batch: InputBatch,
         accepted_arenas: torch.Tensor | None = None,
+        tree_anchors: torch.Tensor | None = None,
     ) -> None:
         """Broadcast the step's sampled tokens (and, after a tree verify, the
-        accepted arenas, ``[>= num_reqs, 1 + W]``)."""
+        accepted arenas, ``[>= num_reqs, 1 + W]``, plus the verify's anchor
+        positions, packed as one ``[num_reqs, (1 + W) + 1]`` relay)."""
         assert self.is_last_rank
         if compute_need_sampled_mask(input_batch) is None:
             # No request needs sampled outputs for a subsequent decode step.
@@ -413,21 +413,28 @@ class PPHandler:
             if self.tree_arena_width:
                 # Sent on every step, so every rank runs the same broadcasts
                 # whether or not it verified trees this step (-1: none).
+                relay = torch.empty(
+                    input_batch.num_reqs,
+                    self.tree_arena_width + 1,
+                    dtype=torch.int64,
+                    device=self.device,
+                )
                 if verifies_trees:
                     assert accepted_arenas is not None
                     assert accepted_arenas.shape[1] == self.tree_arena_width
+                    assert tree_anchors is not None
+                    assert tree_anchors.shape[0] == input_batch.num_reqs
                     # A copy: the verifier rewrites its buffer next step.
-                    arenas = accepted_arenas[: input_batch.num_reqs].clone()
-                    accepted_arenas.record_stream(self.broadcast_stream)
-                else:
-                    arenas = torch.full(
-                        (input_batch.num_reqs, self.tree_arena_width),
-                        -1,
-                        dtype=torch.int64,
-                        device=self.device,
+                    relay[:, : self.tree_arena_width].copy_(
+                        accepted_arenas[: input_batch.num_reqs]
                     )
+                    accepted_arenas.record_stream(self.broadcast_stream)
+                    relay[:, -1] = tree_anchors
+                    tree_anchors.record_stream(self.broadcast_stream)
+                else:
+                    relay.fill_(-1)
                 torch.distributed.broadcast(
-                    arenas, src=self.last_rank, group=self.broadcast_group
+                    relay, src=self.last_rank, group=self.broadcast_group
                 )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)

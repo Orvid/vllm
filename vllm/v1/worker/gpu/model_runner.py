@@ -191,6 +191,10 @@ from vllm.v1.worker.gpu.spec_decode.tree.compaction import (
 )
 from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
 from vllm.v1.worker.gpu.spec_decode.tree.mixers import TreeRecurrentLayers
+from vllm.v1.worker.gpu.spec_decode.tree.selection.layout import (
+    packed_row_width,
+    verify_arena_width,
+)
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
     TreeBatch,
 )
@@ -615,8 +619,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
                 num_draft_tokens=self._draft_carry_width(),
-                tree_packed_width=4 * tree_nodes + 1 if tree_nodes else 0,
-                tree_arena_width=tree_nodes + 1 if tree_nodes else 0,
+                tree_packed_width=packed_row_width(tree_nodes) if tree_nodes else 0,
+                tree_arena_width=verify_arena_width(tree_nodes) if tree_nodes else 0,
             )
 
         # Samplers and decode_query_len created in load_model() after
@@ -3351,15 +3355,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.pcp_manager is not None:
                 input_batch = self.pcp_manager.global_batch
             assert self.pp_handler is not None
-            tree_anchors = None
-            if input_batch.tree_batch is not None:
-                # The verify's anchor positions, before the optimistic update
-                # below: this stage compacts its tree KV from them once the
-                # last stage's accepted arenas arrive.
-                tree_anchors = self.req_states.num_computed_tokens.gpu[
-                    input_batch.idx_mapping
-                ].clone()
-            all_decode_next = self.pp_handler.receive(input_batch, tree_anchors)
+            all_decode_next = self.pp_handler.receive(input_batch)
             # Optimistically update num_computed_tokens for entire batch here.
             # Will be adjusted for rejections if necessary in update_requests.
             self.postprocess_num_computed_tokens(input_batch)
@@ -3390,6 +3386,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
+            # The tree verify's anchor positions ride the accepted-arenas
+            # relay (taken before this step commits), so earlier stages
+            # compact from the same anchors the last stage walked.
             self.pp_handler.broadcast(
                 sampler_output.sampled_token_ids,
                 num_sampled,
@@ -3398,6 +3397,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 accepted_arenas=(
                     self.tree_verifier.accepted_arenas
                     if self.tree_verifier is not None
+                    else None
+                ),
+                tree_anchors=(
+                    self.req_states.num_computed_tokens.gpu[
+                        input_batch.idx_mapping
+                    ].clone()
+                    if input_batch.tree_batch is not None
                     else None
                 ),
             )

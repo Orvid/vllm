@@ -24,6 +24,7 @@ from torch import Tensor
 
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.spec_decode.tree.proposal import DraftProposal
+from vllm.v1.worker.gpu.spec_decode.tree.selection.layout import packed_row_width
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
 
 
@@ -324,7 +325,7 @@ class TreeBuilder:
         # num_nodes], so the tree moves (device store, host carry) as a single
         # copy; the named fields are strided views of it.
         self.packed = torch.zeros(
-            max_num_reqs, 4 * B + 1, dtype=torch.int64, device=dev
+            max_num_reqs, packed_row_width(B), dtype=torch.int64, device=dev
         )
         self.token_ids = self.packed[:, :B]
         self.depths = self.packed[:, B : 2 * B]
