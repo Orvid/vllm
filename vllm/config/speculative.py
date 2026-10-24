@@ -16,12 +16,19 @@ from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import config, replace
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config
+from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.utils.hashing import safe_hash
 from vllm.utils.import_utils import LazyLoader, has_arctic_inference
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 # Minimum tree node budget when no asset-driven bound is configured.
 _DEFAULT_FLOOR = 1
+# In-tree compressed entries complete at node depths that are multiples of the
+# ratio; the deepest nodes a tree reaches are rarest, so ratios above this
+# rarely complete an entry inside a tree. Their boundaries are instead
+# guarded by ``tree_accept_depth_cap`` (the walk stops short of them), and
+# no per-node scratch reservation (r * (budget + 2) positions each) is made.
+_MAX_SCRATCH_RATIO = 8
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
@@ -585,7 +592,7 @@ class SpeculativeConfig:
     not implement. ``_validate_tree`` rejects ``max_tree_budget > 64`` with a clear
     error rather than overflowing the word at runtime."""
     max_tree_depth: int | None = Field(default=None, ge=1)
-    """Tree depth cap; default min(num_speculative_tokens, block_size-1)."""
+    """Tree depth cap; default the drafter's depth (num_speculative_tokens)."""
     tree_s: float = Field(default=1.0, ge=0.25, le=4.0)
     """Operator compute scale: nodes_max = clamp(round(s*policy), ...)."""
     nodes_ceiling: int = Field(default=64, ge=1)
@@ -1996,11 +2003,15 @@ class SpeculativeConfig:
     @property
     def tree_compress_ratios(self) -> tuple[int, ...]:
         """The target's KV compression ratios (DeepSeek-V4 style compressed
-        attention: one cache entry per ``r`` positions), above 1."""
+        attention: one cache entry per ``r`` positions), above 1, from the
+        target's own declaration (legacy ``compress_ratios`` or the
+        per-layer ``layer_types`` of upstream DeepSeek-V4 configs; see
+        ``vllm.transformers_utils.deepseek_v4_utils.get_compress_ratios``).
+        """
         if self.target_model_config is None:
             return ()
-        ratios = getattr(self.target_model_config.hf_config, "compress_ratios", None)
-        return tuple(sorted({r for r in ratios or () if r > 1}))
+        ratios = get_compress_ratios(self.target_model_config.hf_config)
+        return tuple(sorted({r for r in ratios if r > 1}))
 
     @property
     def tree_scratch_ratios(self) -> tuple[int, ...]:
@@ -2008,7 +2019,7 @@ class SpeculativeConfig:
         and so keeps in per-node scratch entries. A tree rarely completes an
         entry of a larger ratio; when one would, its walk stops short of the
         completing depth (see ``tree_indexed.tree_accept_depth_cap``)."""
-        return tuple(r for r in self.tree_compress_ratios if r <= 8)
+        return tuple(r for r in self.tree_compress_ratios if r <= _MAX_SCRATCH_RATIO)
 
     @property
     def tree_scratch_positions(self) -> int:
@@ -2141,23 +2152,12 @@ class SpeculativeConfig:
                 "nodes_ceiling must not exceed max_tree_budget: "
                 f"{self.nodes_ceiling} > {self.max_tree_budget}"
             )
-        hf_config = getattr(self.draft_model_config, "hf_config", None)
-        if hf_config is None:
-            raise ValueError(
-                "tree verification requires the draft model config to expose an HF "
-                "config (for dflash_config.block_size); got none."
-            )
-        block_size = getattr(
-            getattr(hf_config, "dflash_config", {}), "block_size", None
-        )
-        # ``num_speculative_tokens`` is the drafter block depth (position
-        # count); where its block-derived value appears, name it as such so its
-        # role (a DRAFTER depth, never a verify width) is unmistakable.
-        drafter_block_depth = (
-            (int(block_size) - 1) if block_size else self.num_speculative_tokens
-        )
         if self.max_tree_depth is None:
-            self.max_tree_depth = min(self.num_speculative_tokens, drafter_block_depth)
+            # The drafter's declared max depth is its per-step draft count:
+            # the tree cannot accept deeper than the drafter drafts. (The
+            # draft checkpoint's dflash_config.block_size used to pin this
+            # here; the drafter's depth is ``num_speculative_tokens``.)
+            self.max_tree_depth = self.num_speculative_tokens
         if self.max_tree_depth > self.num_speculative_tokens:
             raise ValueError("max_tree_depth must be <= num_speculative_tokens")
 

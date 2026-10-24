@@ -84,6 +84,27 @@ class DSparkMarkovHead(nn.Module):
         """r-dim Markov embedding of ``token_ids`` ([B] -> [B, r])."""
         return self.markov_w1(token_ids)
 
+    def transition_bias(
+        self,
+        prev_token_ids: torch.Tensor,
+        index: torch.Tensor,
+        scale: float = 1.0,
+    ) -> torch.Tensor:
+        """Transition bias from each previous token to each candidate.
+
+        Args:
+            prev_token_ids: ``[..., P]`` previous tokens (target vocab).
+            index: ``[..., C]`` candidate tokens (draft vocab).
+            scale: The logits-processor scale the bias is multiplied by.
+
+        Returns:
+            ``[..., P, C]`` bias, as the sequential head would add it.
+
+        """
+        embed = self.embed(prev_token_ids)
+        weight = self.gathered_weight(index, embed.dtype)
+        return scale * torch.matmul(embed, weight.transpose(-1, -2))
+
     def bias(
         self,
         markov_embed: torch.Tensor,
@@ -287,6 +308,12 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
             return draft_ids
         return draft_ids + self.draft_id_to_target_id[draft_ids]
 
+    @property
+    def markov_head(self) -> DSparkMarkovHead:
+        """The sequential transition-bias head (see
+        ``DSparkMarkovHead.transition_bias``)."""
+        return self.model.markov_head
+
     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.embed(token_ids)
 
@@ -306,26 +333,6 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
             values,
             index,
             self.logits_processor.scale,
-        )
-
-    def markov_transition_bias(
-        self, prev_token_ids: torch.Tensor, index: torch.Tensor
-    ) -> torch.Tensor:
-        """Markov bias from each previous token to each candidate.
-
-        Args:
-            prev_token_ids: ``[..., P]`` previous tokens (target vocab).
-            index: ``[..., C]`` candidate tokens (draft vocab).
-
-        Returns:
-            ``[..., P, C]`` bias, as the sequential head would add it.
-
-        """
-        head = self.model.markov_head
-        embed = head.embed(prev_token_ids)
-        weight = head.gathered_weight(index, embed.dtype)
-        return self.logits_processor.scale * torch.matmul(
-            embed, weight.transpose(-1, -2)
         )
 
     def compute_confidence(

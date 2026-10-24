@@ -128,13 +128,14 @@ def test_tree_rejects_missing_num_speculative_tokens():
         cfg._validate_tree()
 
 
-def test_tree_rejects_draft_without_hf_config():
-    """A draft with the right architecture but no ``hf_config`` raises a clean
-    error, not an AttributeError."""
+def test_tree_depth_defaults_without_draft_hf_config():
+    """The depth default is the drafter's per-step draft count; tree
+    validation does not read the draft checkpoint's hf_config (the
+    dflash_config.block_size pin used to live here)."""
     draft = _draft_cfg()
     draft.hf_config = None  # type: ignore[attr-defined]
-    with pytest.raises(ValueError, match="HF"):
-        _build(draft_model_config=draft)
+    cfg = _build(draft_model_config=draft)
+    assert cfg.max_tree_depth == cfg.num_speculative_tokens
 
 
 def test_tree_nodes_max_tracks_the_s_scaled_budget():
@@ -182,13 +183,9 @@ def test_tree_decode_width_is_static_budget_not_ceiling():
 
 
 def test_tree_accepts_tree_depth_sixteen():
-    """The depth cap is validated only against the drafter block depth, so a
-    drafter with block_size >= 17 admits max_tree_depth == 16."""
+    """The depth cap is validated against the drafter's
+    ``num_speculative_tokens`` only, so a depth equal to it is admitted."""
     cfg = _build(num_speculative_tokens=16, max_tree_depth=16)
-    draft = _draft_cfg()
-    draft.hf_config.dflash_config.block_size = 17  # type: ignore[attr-defined]
-    cfg.draft_model_config = draft  # type: ignore[assignment]
-    cfg._validate_tree()
     assert cfg.max_tree_depth == 16
 
 

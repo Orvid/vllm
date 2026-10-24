@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
@@ -35,9 +35,6 @@ from vllm.v1.worker.gpu.spec_decode.tree.proposal import (
 )
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
 
 logger = init_logger(__name__)
 
@@ -102,9 +99,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.max_num_tokens, dtype=torch.int64, device=device
         )
 
-        # Trees only: the accepted-chain source (the runner's TreeVerifier) and
-        # the tree node budget that sizes the arena->depth context lookup.
-        self.tree_verifier: TreeVerifier | None = None
+        # The tree node budget that sizes the arena->depth context lookup;
+        # tree runs override it with the tree config's node budget (the
+        # TreeSpeculatorMixin owns that state).
         self.nodes_max = 1
         # Fixed-address inputs of the FULL graph's context step: the target's aux
         # hidden states and, for an anchor that reads them, the rejected counts.
@@ -484,15 +481,6 @@ class DFlashSpeculator(DraftModelSpeculator):
     ) -> None:
         """Publish context features required by a draft's candidate head. Runs
         inside the FULL graph, so it must not sync with the host."""
-
-    def set_tree_verifier(self, verifier: "TreeVerifier | None") -> None:
-        """Attach the tree verify accepted-chain source (runner's TreeVerifier).
-
-        Non-tree speculators keep ``None`` and never build the accepted-chain
-        context; tree verification overrides :meth:`_tree_accepted_arenas` to expose
-        ``verifier.accepted_arenas``.
-        """
-        self.tree_verifier = verifier
 
     def _tree_accepted_arenas(self) -> torch.Tensor | None:
         """The tree verify accepted arena per chain depth (``[R, 1 + nodes_max]``,

@@ -40,7 +40,7 @@ class TreeSpeculatorMixin:
     num_query_per_req: int
     input_buffers: Any
     parallel_drafting_token_id: int
-    tree_verifier: TreeVerifier | None
+    query_cudagraph_manager: Any
 
     def __init__(self, vllm_config, device):
         super().__init__(vllm_config, device)  # type: ignore[call-arg]
@@ -56,6 +56,9 @@ class TreeSpeculatorMixin:
         self.tree_decode_width = d.tree_decode_width
         self.tree_lookahead = d.tree_lookahead
         self.nodes_max = d.tree_nodes_max
+        # The accepted-chain source the runner binds on startup (see
+        # ``bind_verifier``); None keeps the linear drafter input prep.
+        self.tree_verifier: TreeVerifier | None = None
         self._last_tree: TreeDraft | None = None
         # Row count the most recent tree build wrote into the selector's
         # persistent buffers (eager build or a replayed drafter graph), so a
@@ -78,6 +81,16 @@ class TreeSpeculatorMixin:
             dtype=torch.int64,
             device=device,
         )
+
+    def bind_verifier(self, verifier: TreeVerifier | None) -> None:
+        """Bind the target's ``TreeVerifier`` as the accepted-chain source.
+
+        The runner constructs the verifier at startup (tree verification
+        only). The next step's draft input prep reads the accepted arenas
+        from it via :meth:`_tree_accepted_arenas`; ``None`` keeps the linear
+        (chain) input prep.
+        """
+        self.tree_verifier = verifier
 
     def _tree_accepted_arenas(self) -> torch.Tensor | None:
         """Accepted node arena per chain depth from the last verify.
@@ -130,7 +143,7 @@ class TreeSpeculatorMixin:
         width = self.draft_tokens.shape[1]
         self.draft_tokens[:num_reqs] = tree.token_ids[:num_reqs, :width]
 
-    def get_latest_tree_packed(self, num_reqs: int) -> torch.Tensor | None:
+    def latest_tree_packed(self, num_reqs: int) -> torch.Tensor | None:
         """The batch's trees as packed ``[num_reqs, 4 * nodes_max + 1]`` rows
         (tokens | depths | parents | words | num_nodes), or ``None`` before the
         first build."""
@@ -143,6 +156,28 @@ class TreeSpeculatorMixin:
                 "were built; draft/tree timing diverged."
             )
         return self.tree_selector.packed[:num_reqs]
+
+    def tree_path_stats(self, num_reqs: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """This build's per-node path masses and depths (``[R, B]`` each) for
+        the adaptive width controller's expected-acceptance curves."""
+        selector = self.tree_selector
+        return selector.logp[:num_reqs], selector.depths[:num_reqs]
+
+    def profile_draft_ms(
+        self, num_reqs: int, gpu_ms: Any
+    ) -> float:
+        """GPU time of the drafter's FULL graph for ``num_reqs`` (0 if the
+        drafter has no graph at that size)."""
+        manager = self.query_cudagraph_manager
+        if manager is None:
+            return 0.0
+        query_len = self.num_query_per_req
+        desc = manager.dispatch(
+            num_reqs, num_reqs * query_len, query_len, num_active_loras=0
+        )
+        if desc.cg_mode != CUDAGraphMode.FULL:
+            return 0.0
+        return gpu_ms(lambda: manager.run_fullgraph(desc))
 
     def _mark_draft_graph_built(self, rows: int) -> None:
         """Record the row count a replayed drafter graph just wrote."""

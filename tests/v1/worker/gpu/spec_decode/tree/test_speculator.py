@@ -186,6 +186,17 @@ def test_selector_scores_independent_positions_by_their_own_logits() -> None:
     assert torch.equal(a.packed, b.packed)
 
 
+class _MarkovHead:
+    """DSparkMarkovHead stand-in: a transition bias of
+    ``scale * prev * w[draft id]``."""
+
+    def __init__(self, w):
+        self.w = w
+
+    def transition_bias(self, prev, index, scale=1.0):
+        return scale * prev.float().unsqueeze(-1) * self.w[index].unsqueeze(-2)
+
+
 class _MarkovModel:
     """A DSpark stand-in: target vocab 6, draft vocab 3 holding target tokens
     1, 3 and 4, and a Markov bias of ``prev * w[draft id]``."""
@@ -193,6 +204,10 @@ class _MarkovModel:
     d2t = torch.tensor([1, 2, 2])  # draft id + offset = target id
     t2d = torch.tensor([-1, 0, -1, 1, 2, -1])
     w = torch.tensor([0.0, 1.0, -1.0])
+
+    def __init__(self):
+        self.markov_head = _MarkovHead(self.w)
+        self.logits_processor = SimpleNamespace(scale=1.0)
 
     def map_draft_to_target(self, ids):
         return ids + self.d2t[ids]
@@ -202,9 +217,6 @@ class _MarkovModel:
 
     def markov_bias(self, embed):
         return embed[:, None] * self.w
-
-    def markov_transition_bias(self, prev, index):
-        return prev.float().unsqueeze(-1) * self.w[index].unsqueeze(-2)
 
 
 def test_dspark_candidates_follow_the_greedy_chain() -> None:

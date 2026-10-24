@@ -159,7 +159,12 @@ class DSparkProposal(DraftProposal):
         )
         unary = base.gather(-1, draft_ids).float()
         unary = torch.where(in_vocab, unary, float("-inf"))
-        bias = self._model.markov_transition_bias(prev, draft_ids).float()
+        head = self._model.markov_head
+        bias = head.transition_bias(
+            prev,
+            draft_ids,
+            scale=self._model.logits_processor.scale,
+        ).float()
         return unary.unsqueeze(-2) + bias
 
 

@@ -901,9 +901,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                     # The tree drafter conditions its next step on the
                     # accepted chain; give it the verifier it reads that from.
-                    setter = getattr(self.speculator, "set_tree_verifier", None)
-                    if setter is not None:
-                        setter(self.tree_verifier)
+                    self.speculator.bind_verifier(  # type: ignore[union-attr]
+                        self.tree_verifier
+                    )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
                 self.device,
@@ -1678,16 +1678,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> float:
         """GPU time of the drafter's FULL graph for ``num_reqs`` (0 if the
         drafter has no graph at that size)."""
-        manager = getattr(self.speculator, "query_cudagraph_manager", None)
-        if manager is None:
-            return 0.0
-        query_len = self.speculator.num_query_per_req  # type: ignore[union-attr]
-        desc = manager.dispatch(
-            num_reqs, num_reqs * query_len, query_len, num_active_loras=0
-        )
-        if desc.cg_mode != CUDAGraphMode.FULL:
-            return 0.0
-        return gpu_ms(lambda: manager.run_fullgraph(desc))
+        return self.speculator.profile_draft_ms(num_reqs, gpu_ms)  # type: ignore[union-attr]
 
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
@@ -2326,12 +2317,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._tree_store[input_batch.idx_mapping] = tree_packed
         self._tree_valid[input_batch.idx_mapping_np] = True
         if self._tree_width_ctl is not None:
-            selector = self.speculator.tree_selector  # type: ignore[union-attr]
+            logp, depths = self.speculator.tree_path_stats(  # type: ignore[union-attr]
+                input_batch.num_reqs
+            )
             self._tree_width_ctl.record_trees(
                 input_batch.idx_mapping,
                 input_batch.idx_mapping_np,
-                selector.logp[: input_batch.num_reqs],
-                selector.depths[: input_batch.num_reqs],
+                logp,
+                depths,
             )
 
     def _load_trees(
@@ -3550,12 +3543,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # (read by the next step's prepare_inputs). Like the draft tokens,
             # the trees reach the scheduler only when structured output needs
             # them for grammar validation.
-            _packed_getter = getattr(self.speculator, "get_latest_tree_packed", None)
-            tree_packed = (
-                _packed_getter(input_batch.num_reqs)
-                if _packed_getter is not None
-                else None
-            )
+            spec = self.speculative_config
+            tree_packed = None
+            if spec is not None and spec.use_tree():
+                tree_packed = self.speculator.latest_tree_packed(  # type: ignore[union-attr]
+                    input_batch.num_reqs
+                )
             if tree_packed is not None:
                 self._store_trees(input_batch, tree_packed)
             self.draft_tokens_handler.set_draft_tokens(
