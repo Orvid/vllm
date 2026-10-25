@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
-from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -21,6 +20,11 @@ from vllm.v1.worker.gpu.async_utils import StepTimingSample, stream
 from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
+)
+from vllm.v1.worker.gpu.spec_decode.cost_model import (
+    StepCostTable,
+    build_step_cost_table,
+    sample_summary,
 )
 
 logger = init_logger(__name__)
@@ -77,57 +81,6 @@ _assign_draft_token_budget_compiled = torch.compile(
 )
 
 
-def build_cost_tables_from_curves(
-    draft_curve: list[tuple[int, float]],
-    verify_curve: list[tuple[int, float]],
-    max_num_reqs: int,
-    max_batch_tokens: int,
-    cudagraph_limit: int = 0,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build cost tables: graph-padded below the capture limit, smooth above.
-
-    Args:
-        draft_curve: (size, cost) samples for the draft model.
-        verify_curve: (size, cost) samples for the verify model.
-        max_num_reqs: Largest request count to build a table for.
-        max_batch_tokens: Largest token count to build a table for.
-        cudagraph_limit: Largest cudagraph-captured size. At or below it,
-            execution pads up to the next captured size, so cost is a step
-            function. Above it there is no padding, so cost is continuous.
-
-    """
-
-    def build_table(limit: int, curve: list[tuple[int, float]]) -> np.ndarray:
-        xs, ys = np.asarray(curve, dtype=np.float64).T
-        ys = np.maximum.accumulate(ys)
-        values = np.arange(limit + 1)
-        # Execution pads to the next captured size, so cost is a step
-        # function of the padded size: smooth interpolation would invent
-        # marginal per-token costs that don't exist within a pad bucket.
-        idx = np.searchsorted(xs, values, side="left")
-        result = ys[np.minimum(idx, len(xs) - 1)]
-        # Past the capture limit nothing pads, so cost really is continuous in
-        # size; snapping to the next profiled point overestimates badly when
-        # the profiled points are far apart. Interpolate only between points
-        # that are themselves past the limit: crossing the limit loses
-        # cudagraphs entirely, which is a genuine discontinuity, so the first
-        # point above it must not be blended with the last one below.
-        if cudagraph_limit:
-            smooth = values > cudagraph_limit
-            above = xs > cudagraph_limit
-            if smooth.any() and above.any():
-                result[smooth] = np.interp(values[smooth], xs[above], ys[above])
-        if len(xs) > 1:
-            after = values > xs[-1]
-            slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
-            result[after] = ys[-1] + slope * (values[after] - xs[-1])
-        return result
-
-    draft_table = np.maximum(build_table(max_num_reqs, draft_curve), 0.0)
-    verify_table = np.maximum(build_table(max_batch_tokens, verify_curve), 1e-6)
-    return draft_table, verify_table
-
-
 class AdaptiveVerificationManager:
     def __init__(
         self,
@@ -147,7 +100,7 @@ class AdaptiveVerificationManager:
         # address the compacted layout, so the budget must fit one chunk.
         self._max_total_logits = max_total_logits
         self.query_start_loc = query_start_loc
-        self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
+        self.cost_tables: tuple[StepCostTable, StepCostTable] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
@@ -210,22 +163,14 @@ class AdaptiveVerificationManager:
                 }
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
-        def median_curve(
-            points: Iterable[tuple[int, float]],
-        ) -> list[tuple[int, float]]:
-            grouped: defaultdict[int, list[float]] = defaultdict(list)
-            for key, value in points:
-                grouped[key].append(value)
-            return [(k, float(np.median(v))) for k, v in sorted(grouped.items())]
-
         # Draft curve: eager-target steps inflate drafter timings (the CPU is
         # still launching kernels, opening gaps between the drafter's events),
         # and request counts — unlike token counts — collide across execution
         # modes, so only graph-replay samples may price the draft curve.
-        draft_curve = median_curve(
+        draft_curve = sample_summary(
             (s.num_reqs, s.drafter_ms) for s in samples if s.full_cudagraph
         )
-        verify_curve = median_curve(
+        verify_curve = sample_summary(
             (s.num_target_tokens, s.forward_ms) for s in samples
         )
         self.set_cost_curves(draft_curve, verify_curve)
@@ -244,12 +189,29 @@ class AdaptiveVerificationManager:
                 "`enable_adaptive_verification=false` in the speculative config to "
                 "verify a fixed number of drafts instead."
             )
-        self.cost_tables = build_cost_tables_from_curves(
-            draft_curve,
-            verify_curve,
-            self.req_states.max_num_reqs,
-            self.req_states.max_num_batched_tokens,
-            self._cudagraph_limit,
+        self.cost_tables = (
+            StepCostTable(
+                np.maximum(
+                    build_step_cost_table(
+                        draft_curve,
+                        self.req_states.max_num_reqs,
+                        self._cudagraph_limit,
+                    ),
+                    0.0,
+                ),
+                ema_enabled=False,
+            ),
+            StepCostTable(
+                np.maximum(
+                    build_step_cost_table(
+                        verify_curve,
+                        self.req_states.max_num_batched_tokens,
+                        self._cudagraph_limit,
+                    ),
+                    1e-6,
+                ),
+                ema_enabled=False,
+            ),
         )
         logger.debug("DSpark cost tables: %s", self.cost_tables)
 
@@ -317,7 +279,9 @@ class AdaptiveVerificationManager:
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
         scores = scores[:max_draft_budget]
-        draft_cost_ms, verify_cost_ms = self.cost_tables
+        draft_table, verify_table = self.cost_tables
+        draft_cost_ms = draft_table.table
+        verify_cost_ms = verify_table.table
         num_sampling_requests = np.count_nonzero(
             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
             >= self.req_states.prefill_len.np[slots]

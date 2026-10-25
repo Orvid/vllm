@@ -31,9 +31,14 @@ from collections import deque
 import numpy as np
 import torch
 
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_pin_memory_available
+from vllm.v1.worker.gpu.spec_decode.cost_model import (
+    StepCostTable,
+    build_width_cost_table,
+)
 
 logger = init_logger(__name__)
 
@@ -48,16 +53,14 @@ _PRIOR_N = 4.0
 # tracks a drifting workload.
 _DECAY_INTERVAL = 512
 _RING = 4
-# Online step-cost correction: EMA weight per measured step once a width has
-# that many samples (half-life ~44 steps, so it follows drifting costs), and
-# the cap on a measured interval relative to its prediction.
-_COST_ALPHA = 1.0 / 64
-_MAX_STEP_RATIO = 3.0
 # Log the width choice's inputs this often (in selections).
 _LOG_EVERY = 256
 # Every this many selections, verify a width with fewer cost samples than this.
 _EXPLORE_EVERY = 32
 _EXPLORE_MIN_SAMPLES = 8
+# Every this many selections, ranks re-broadcast their cost table and online
+# correction (the ranks' measured step times drift apart).
+_SYNC_EVERY = 32
 
 
 @triton.jit
@@ -147,12 +150,19 @@ class TreeWidthController:
 
     """
 
-    def __init__(self, widths: list[int], max_num_reqs: int, device: torch.device):
+    def __init__(
+        self,
+        widths: list[int],
+        max_num_reqs: int,
+        device: torch.device,
+        tp_size: int = 1,
+    ):
         assert widths == sorted(set(widths)) and widths[0] >= 1
         self.widths = widths
         self.B = widths[-1]
         self.max_num_reqs = max_num_reqs
         self.device = device
+        self._tp_size = tp_size
         nl = len(widths)
         self._widths_t = torch.tensor(widths, dtype=torch.int32, device=device)
 
@@ -191,15 +201,10 @@ class TreeWidthController:
         # Running mean per-request curve, standing in for requests whose own
         # curve has not reached the host yet.
         self._mean_curve: np.ndarray | None = None
-        # cost_ms[j, n]: profiled step time verifying widths[j] for n requests.
-        self.cost_ms: np.ndarray | None = None
-        # Online correction per width (ms): the startup profile replays graphs
-        # on dummy inputs, so it misses per-step work outside them and costs
-        # that depend on the real data and drift over time (e.g. which MoE
-        # experts the rows reach and whether they are resident).
-        self.cost_delta_ms = np.zeros(nl, dtype=np.float64)
+        # The profiled step-cost table per (width, request count) and its
+        # online per-width correction (see StepCostTable).
+        self.cost_table: StepCostTable | None = None
         self.throughput = 0.0
-        self._cost_samples = np.zeros(nl, dtype=np.int64)
         self._next_event = torch.cuda.Event(enable_timing=True)
         self._open: tuple[torch.cuda.Event, int, int] | None = None
         self._timed: deque[tuple[torch.cuda.Event, int, int, torch.cuda.Event]] = (
@@ -207,6 +212,13 @@ class TreeWidthController:
         )
         self._num_selects = 0
         self._num_blind = 0
+
+    @property
+    def cost_delta_ms(self) -> np.ndarray:
+        """Per-width online cost correction (ms), as the shared table keeps
+        it."""
+        assert self.cost_table is not None
+        return self.cost_table.delta
 
     def add_request(self, slot: int) -> None:
         self.first_built_step[slot] = -1
@@ -300,13 +312,28 @@ class TreeWidthController:
 
     def set_cost_table(self, cost_ms: np.ndarray) -> None:
         assert cost_ms.shape[0] == len(self.widths)
-        self.cost_ms = cost_ms
+        self.cost_table = StepCostTable(cost_ms, ema_enabled=True)
+
+    def _sync_cost_state(self) -> None:
+        """Tensor-parallel ranks time their own steps, so their measured
+        corrections drift apart, but every rank must verify the same width
+        (their collectives mismatch otherwise) and draft the same trees.
+        Rank 0's table and correction decide: a tiny tensor broadcast, run
+        periodically from ``select`` rather than per step."""
+        group = get_tp_group() if self._tp_size > 1 else None
+        if group is None:
+            return
+        assert self.cost_table is not None
+        # torch.from_numpy shares the buffers, so the in-place broadcast
+        # refreshes the host tables directly.
+        group.broadcast(torch.from_numpy(self.cost_table.table), src=0)
+        group.broadcast(torch.from_numpy(self.cost_table.delta), src=0)
 
     def step_cost_ms(self, n: int) -> np.ndarray:
         """Expected step time per width for ``n`` requests: the profiled
         table plus each width's online correction."""
-        assert self.cost_ms is not None
-        return self.cost_ms[:, min(n, self.cost_ms.shape[1] - 1)] + self.cost_delta_ms
+        assert self.cost_table is not None
+        return self.cost_table.predict_row(n)
 
     def _time_step(self, j: int, n: int, timed: bool = True) -> None:
         """Mark a step boundary on the stream; the interval from the previous
@@ -327,16 +354,8 @@ class TreeWidthController:
     def observe_step_time(self, j: int, n: int, ms: float) -> None:
         """Fold a measured step time (``widths[j]``, ``n`` requests) into the
         width's cost correction."""
-        predicted = self.step_cost_ms(n)[j]
-        # An interval spanning other work (a prefill, an idle engine)
-        # overstates this width's cost, so one sample moves the estimate by a
-        # bounded amount; a real, larger cost still converges.
-        ms = min(ms, _MAX_STEP_RATIO * predicted)
-        # A running mean over a width's first samples (so a few steps already
-        # correct a badly profiled width), then an EMA that follows drift.
-        self._cost_samples[j] += 1
-        alpha = max(_COST_ALPHA, 1.0 / self._cost_samples[j])
-        self.cost_delta_ms[j] += alpha * (ms - predicted)
+        assert self.cost_table is not None
+        self.cost_table.observe((j, n), ms)
 
     def select(self, slots: np.ndarray, timed: bool = True) -> int:
         """Verify width for a decode batch over request-state ``slots``.
@@ -348,8 +367,10 @@ class TreeWidthController:
 
         """
         n = len(slots)
-        if self.cost_ms is None or n == 0 or len(self.widths) == 1:
+        if self.cost_table is None or n == 0 or len(self.widths) == 1:
             return self.B
+        if self._num_selects % _SYNC_EVERY == 0:
+            self._sync_cost_state()
         self._poll()
         first = self.first_built_step[slots]
         known = self.host_curves[slots[(first >= 0) & (first <= self._applied_step)]]
@@ -378,12 +399,14 @@ class TreeWidthController:
         self.throughput = float(rate[j])
         self._num_selects += 1
         if self._num_selects % _EXPLORE_EVERY == 0:
+            assert self.cost_table is not None
             # Now and then verify a width whose cost has few samples, so one
             # early misleading sample cannot rule it out for good.
-            k = int(np.argmin(self._cost_samples))
-            if self._cost_samples[k] < _EXPLORE_MIN_SAMPLES:
+            k = int(np.argmin(self.cost_table.samples))
+            if self.cost_table.samples[k] < _EXPLORE_MIN_SAMPLES:
                 j = k
         if self._num_selects % _LOG_EVERY == 0:
+            assert self.cost_table is not None
             logger.info(
                 "Tree width: %d reqs, widths %s, expected tokens %s, step ms %s "
                 "(measured steps %s), chose %d",
@@ -391,7 +414,7 @@ class TreeWidthController:
                 self.widths,
                 np.round(n + expected, 2).tolist(),
                 np.round(cost, 1).tolist(),
-                self._cost_samples.tolist(),
+                self.cost_table.samples.tolist(),
                 self.widths[j],
             )
         self._time_step(j, n, timed)
@@ -415,17 +438,6 @@ def build_cost_table(
     max_num_reqs: int,
 ) -> np.ndarray:
     """Dense ``[len(widths), max_num_reqs + 1]`` step-cost table from profiled
-    ``(width, num_reqs) -> ms`` samples, linear between sampled counts."""
-    table = np.zeros((len(widths), max_num_reqs + 1), dtype=np.float64)
-    n_all = np.arange(max_num_reqs + 1)
-    for j, w in enumerate(widths):
-        pts = sorted((n, ms) for (ww, n), ms in samples.items() if ww == w)
-        xs = np.array([p[0] for p in pts], dtype=np.float64)
-        ys = np.maximum.accumulate(np.array([p[1] for p in pts], dtype=np.float64))
-        table[j] = np.interp(n_all, xs, ys)
-        if len(xs) > 1:
-            after = n_all > xs[-1]
-            slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
-            table[j, after] = ys[-1] + slope * (n_all[after] - xs[-1])
-    # A wider verify never costs less; profiling noise must not say otherwise.
-    return np.maximum(np.maximum.accumulate(table, axis=0), 1e-3)
+    ``(width, num_reqs) -> ms`` samples, linear between sampled counts (the
+    shared builder without a cudagraph capture limit)."""
+    return build_width_cost_table(samples, widths, max_num_reqs)

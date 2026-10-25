@@ -27,7 +27,6 @@ import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
-from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.triton_utils import tl, triton
@@ -45,9 +44,9 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+from vllm.v1.worker.gpu.spec_decode.cost_model import build_width_cost_table
 from vllm.v1.worker.gpu.spec_decode.tree.adaptive_width import (
     TreeWidthController,
-    build_cost_table,
     default_profile_request_counts,
 )
 from vllm.v1.worker.gpu.spec_decode.tree.compaction import (
@@ -440,7 +439,10 @@ class TreeVerificationManager:
                 self.tree_pp_widths = np.zeros(self.max_num_reqs, dtype=np.int64)
             if len(ladder) > 1 and self.is_last_pp_rank:
                 self.tree_width_ctl = TreeWidthController(
-                    ladder, self.max_num_reqs, self.device
+                    ladder,
+                    self.max_num_reqs,
+                    self.device,
+                    tp_size=self.parallel_config.tensor_parallel_size,
                 )
         if spec is not None and spec.use_tree():
             assert spec.max_tree_depth is not None
@@ -729,13 +731,7 @@ class TreeVerificationManager:
         step."""
         ctl = self.tree_width_ctl
         assert ctl is not None
-        width = ctl.select(slots, timed)
-        if self.parallel_config.tensor_parallel_size > 1:
-            # Tensor-parallel ranks time their own steps, so their controllers
-            # drift apart; they must verify the same width (or their
-            # collectives mismatch) and draft the same trees: rank 0 decides.
-            width = get_tp_group().broadcast_object(width, src=0)
-        return width
+        return ctl.select(slots, timed)
 
     def profile_width_costs(
         self,
@@ -826,7 +822,17 @@ class TreeVerificationManager:
                     draft_ms[num_reqs],
                 )
                 samples[(width, num_reqs)] = target_ms + logits_ms + draft_ms[num_reqs]
-        ctl.set_cost_table(build_cost_table(samples, ctl.widths, self.max_num_reqs))
+        ctl.set_cost_table(
+            build_width_cost_table(
+                samples,
+                ctl.widths,
+                self.max_num_reqs,
+                cudagraph_limit=(
+                    self.vllm_config.compilation_config.max_cudagraph_capture_size
+                    or 0
+                ),
+            )
+        )
         logger.info(
             "Adaptive tree verify widths %s, profiled step ms: %s",
             ctl.widths,
