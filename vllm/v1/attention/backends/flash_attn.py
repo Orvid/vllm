@@ -565,7 +565,7 @@ class FlashAttentionMetadata:
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
 
-    # tree verify (FA2/FA3): no mask hook, so each tree request's verify is
+    # Tree verify: no mask hook, so each tree request's verify is
     # split (see ``vllm.v1.attention.ops.tree_attention``). ``tree_mask`` and
     # ``tree_width`` come from the ``TreeVerifyContext``; ``tree_context_lens``
     # is the context each tree request's rows attend unmasked;
@@ -634,9 +634,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         else AttentionCGSupport.UNIFORM_BATCH
     )
     supports_update_block_table: bool = True
-    # FA2/FA3 split the tree verify; FA4 has no tree mask vehicle in this
-    # series, so a tree run on FA4 fails closed at the runner's support check.
-    supports_tree_verify = get_flash_attn_version() in (2, 3)
+    # Every flash-attention version verifies trees through the same split
+    # path (a causal pass and a context pass merged by log-sum-exp); the
+    # version is declared per instance, never per class body, so an
+    # import-time platform-default read cannot silently veto a
+    # config-selected version.
+    supports_tree_verify: ClassVar[bool] = True
 
     @classmethod
     def get_cudagraph_support(
@@ -733,7 +736,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         )
         spec_config = vllm_config.speculative_config
         self._tree_context_lens: torch.Tensor | None = None
-        if fa_version != 4 and spec_config is not None and spec_config.use_tree():
+        if spec_config is not None and spec_config.use_tree():
             self._tree_context_lens = torch.zeros(
                 vllm_config.scheduler_config.max_num_seqs,
                 dtype=torch.int32,
@@ -756,13 +759,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         )
         if (
             self.dcp_world_size > 1
-            and fa_version != 4
             and spec_config is not None
             and spec_config.use_tree()
         ):
             raise NotImplementedError(
-                "speculative tree verification on FA2/FA3 does not support "
-                "decode context parallelism."
+                "FlashAttention tree verification does not support decode "
+                "context parallelism."
             )
 
         # Fused draft decode reuses the captured metadata object across draft
@@ -1511,10 +1513,13 @@ class FlashAttentionImpl(AttentionImpl):
         )
         if self.sinks is not None or key is None or value is None:
             raise NotImplementedError(
-                "speculative tree verification on FA2/FA3 does not support "
-                "attention sinks or KV-sharing layers."
+                "FlashAttention tree verification does not support attention "
+                "sinks or KV-sharing layers."
             )
         num_tokens = query.shape[0]
+        # The FA4 head-dim-256 kernel has no SplitKV: the split count selects
+        # a kernel, and only 1 exists for it.
+        num_splits = 1 if self.fa4_hd256 else attn_metadata.max_num_splits
         common = dict(
             q=query,
             k=key_cache,
@@ -1529,7 +1534,7 @@ class FlashAttentionImpl(AttentionImpl):
             q_descale=q_descale,
             k_descale=k_descale,
             v_descale=v_descale,
-            num_splits=attn_metadata.max_num_splits,
+            num_splits=num_splits,
         )
         if attn_metadata.tree_needs_causal:
             # Requests without a tree run the causal kernel; the merge below

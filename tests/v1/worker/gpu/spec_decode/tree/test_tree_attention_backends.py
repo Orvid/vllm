@@ -92,6 +92,21 @@ def _packed_b12x_cache(kv_cache: torch.Tensor, head_size: int) -> torch.Tensor:
 def test_backend_verifies_trees(
     backend, use_cuda_graph, qwen3_config_path, workspace_init
 ):
+    _verify_trees(
+        backend,
+        use_cuda_graph,
+        qwen3_config_path,
+        workspace_init,
+    )
+
+
+def _verify_trees(
+    backend,
+    use_cuda_graph,
+    qwen3_config_path,
+    workspace_init,
+    flash_attn_version: int = 2,
+):
     if not _supported(backend):
         pytest.skip(f"{backend.name} is not available here")
     reqs: list[Req] = _requests()
@@ -108,8 +123,8 @@ def test_backend_verifies_trees(
         max_num_batched_tokens=512,
     )
     vllm_config.speculative_config = _spec_config()
-    # FA2 splits the verify; FA4 (the default on SM120) masks it instead.
-    vllm_config.attention_config.flash_attn_version = 2
+    # Every flash-attention version splits the tree verify.
+    vllm_config.attention_config.flash_attn_version = flash_attn_version
     num_heads = vllm_config.model_config.get_num_attention_heads(
         vllm_config.parallel_config
     )
@@ -181,3 +196,31 @@ def test_backend_verifies_trees(
         )
     ref = _reference(reqs, batch, query, ks, vs, head_size**-0.5)
     torch.testing.assert_close(output.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+def test_backend_verifies_trees_fa4(
+    use_cuda_graph, qwen3_config_path, workspace_init
+):
+    """FA4 verifies trees through the same split path as FA2/FA3: the FA4
+    branch of ``flash_attn_varlen_func`` passes the tree context lengths and
+    page table straight through, and the merge reads FA4's per-head LSE
+    layout. Only SM90/SM100 run FA4.
+
+    The FA4 head-dim-256 kernel (SM90/100, head dim 256) pins ``num_splits=1``
+    in the split forward; it needs a 256-d model config and runs on the
+    SM90/100 hardware plan, not this harness's 128-d qwen3 config."""
+    from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+    if not is_fa_version_supported(4):
+        pytest.skip("FA4 is not available here")
+    major, _ = torch.cuda.get_device_capability(DEVICE)
+    if major not in (9, 10):
+        pytest.skip("FA4 tree verification is verified on SM90/SM100 only")
+    _verify_trees(
+        AttentionBackendEnum.FLASH_ATTN,
+        use_cuda_graph,
+        qwen3_config_path,
+        workspace_init,
+        flash_attn_version=4,
+    )
