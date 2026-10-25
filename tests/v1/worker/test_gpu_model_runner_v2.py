@@ -93,6 +93,10 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.max_num_reqs = 1
     runner.max_num_tokens = 2
     runner.device = torch.device("cuda")
+    runner.tree_mgr = SimpleNamespace(
+        bind_attn_groups=lambda groups: None,
+        check_support=lambda draft_layers: None,
+    )
 
     raw_spec = CircularBufferSpec(
         block_size=8,
@@ -283,6 +287,9 @@ def _make_capture_runner(captured: bool) -> GPUModelRunner:
     runner.kv_cache_config = None
     runner.use_aux_hidden_state_outputs = False
     runner.kv_connector = model_runner_module.NO_OP_KV_CONNECTOR
+    # capture_model reads the tree manager's width controller and structure;
+    # without trees both are absent on the real runner.
+    runner.tree_mgr = SimpleNamespace(tree_width_ctl=None, tree_ctx=None)
     return runner
 
 

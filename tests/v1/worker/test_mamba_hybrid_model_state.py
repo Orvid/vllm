@@ -49,6 +49,8 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         dcp_local_seq_lens=None,
         positions=positions,
         prompt_lens=torch.tensor([1024], dtype=torch.int32),
+        tree_batch=None,
+        tree_verify=None,
     )
     expected_metadata = {"layer": object()}
     build_attn_metadata = Mock(return_value=expected_metadata)
@@ -123,6 +125,8 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         dcp_local_seq_lens=None,
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
+        tree_batch=None,
+        tree_verify=None,
     )
     build_attn_metadata = Mock(return_value={})
     monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
@@ -201,6 +205,8 @@ def _input_batch(
         dcp_local_seq_lens=None,
         positions=torch.zeros(num_tokens, dtype=torch.int64),
         prompt_lens=None,
+        tree_batch=None,
+        tree_verify=None,
     )
 
 
