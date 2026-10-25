@@ -22,7 +22,6 @@ from tests.v1.worker.gpu.spec_decode.tree.helpers import sampled_verify
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     tree_verify_reference,
 )
-from vllm.v1.worker.gpu.model_runner import _tree_chain_context
 from vllm.v1.worker.gpu.sample.bad_words import apply_bad_words
 from vllm.v1.worker.gpu.sample.penalties import apply_penalties
 from vllm.v1.worker.gpu.sample.thinking_budget import (
@@ -31,6 +30,7 @@ from vllm.v1.worker.gpu.sample.thinking_budget import (
 )
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeBatch
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
+from vllm.v1.worker.gpu.spec_decode.tree.verification import tree_chain_context
 
 _DEVICES = ["cuda"]
 
@@ -99,7 +99,7 @@ def _chain_fixture(device):
         _make_tree([11, 5, 3, 9], [-1, -1, 0, 1], [1, 1, 2, 2], device, num_nodes=4)
     ]
     tree_batch = _fake_tree_batch(trees, device)
-    chain_len, chain = _tree_chain_context([0, 5], 4, device, tree_batch)
+    chain_len, chain = tree_chain_context([0, 5], 4, device, tree_batch)
     return trees, chain_len, chain, 16
 
 
