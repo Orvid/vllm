@@ -2702,11 +2702,9 @@ class Scheduler(SchedulerInterface):
         num_invalid_spec_tokens: dict[str, int] = {}
 
         sched_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
-        for i, (req_id, spec_token_ids) in enumerate(
-            zip(
-                draft_token_ids.req_ids,
-                draft_token_ids.draft_token_ids,
-            )
+        for req_id, spec_token_ids in zip(
+            draft_token_ids.req_ids,
+            draft_token_ids.draft_token_ids,
         ):
             request = self.requests.get(req_id)
             if request is None or request.is_finished():
