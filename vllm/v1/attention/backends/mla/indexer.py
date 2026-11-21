@@ -333,6 +333,15 @@ class KpoolTailBackend(DeepseekV32IndexerBackend):
 
 
 class DeepseekV4IndexerBackend(DeepseekV32IndexerBackend):
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # ROCm runs adaptive verification through the per-token flattened
+        # indexer path, which derives row ownership from device decode lengths.
+        return (
+            current_platform.is_rocm()
+            or super().supports_device_cpu_query_lens_mismatch()
+        )
+
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_V4_INDEXER"
@@ -976,7 +985,10 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
     return not _supports_native_decode(next_n) or (
         speculative_config is not None
         and speculative_config.enable_adaptive_verification
-        and _supports_flattened_device_query_lens()
+        and (
+            _supports_flattened_device_query_lens()
+            or _rocm_supports_flattened_device_query_lens(vllm_config)
+        )
     )
 
 
@@ -1010,15 +1022,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-        if (
-            self.use_pcp
-            and self.vllm_config.speculative_config is not None
-            and self.vllm_config.speculative_config.use_tree()
-        ):
-            raise NotImplementedError(
-                "speculative tree verification of compressed sparse-MLA KV "
-                "is not supported with prefill context parallelism."
-            )
+        # PCP with trees is rejected at config time (VllmConfig
+        # _validate_tree_attention): PCP partitions the batch without
+        # re-basing the tree context.
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1682,8 +1688,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 and step_next_n_ok
             )
 
-            tree_verify = common_attn_metadata.tree_verify
-            if tree_verify is not None:
+            if common_attn_metadata.tree_verify is not None:
                 # Tree rows' lengths follow their depth (true position), so a
                 # row's candidates are its context's compressed entries plus
                 # its own path's in-tree ones (see sparse_attn_indexer).
@@ -1692,7 +1697,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 )
                 apply_tree_row_seq_lens(
                     seq_lens.reshape(-1),
-                    tree_verify,
+                    common_attn_metadata.tree_verify,
                     common_attn_metadata.positions,
                     num_decode_tokens,
                 )
@@ -1843,7 +1848,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             attn_metadata.token_to_req = common_attn_metadata.token_to_req_indices(
                 self.tree_token_to_req
             )
-            attn_metadata.entry_block_table = block_table
+            # The per-request table: the decode branch rebound ``block_table``
+            # to a per-token table, and the tree kernel indexes blocks by
+            # request.
+            attn_metadata.entry_block_table = common_attn_metadata.block_table_tensor
 
         return attn_metadata
 

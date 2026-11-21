@@ -2733,7 +2733,14 @@ class Scheduler(SchedulerInterface):
                 num_invalid_spec_tokens[req_id] = num_invalid_tokens
 
             sched_spec_tokens[req_id] = spec_token_ids
-            request.tree_draft = trees[i] if trees is not None else None
+            tree = trees[i] if trees is not None else None
+            if tree is not None:
+                # The deferred path never sets request.spec_token_ids, so the
+                # schedule-time tree trim (which is gated on it) cannot run;
+                # trim to the scheduled count here, or the grammar steer would
+                # walk nodes past the scheduled draft rows.
+                tree = tree.truncated(orig_num_spec_tokens)
+            request.tree_draft = tree
 
         scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 

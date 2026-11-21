@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
         TreeBatch,
-        TreeDraft,
     )
 
 
@@ -130,8 +129,7 @@ class InputBatch:
     slot_positions: torch.Tensor | None = None
 
     # The batch's trees as batched [num_reqs, W] device tensors, populated in
-    # prepare_inputs for the sample step; ``drafts`` holds the per-request
-    # ``TreeDraft`` views and is None for non-tree batches.
+    # prepare_inputs for the sample step; None for non-tree batches.
     tree_batch: "TreeBatch | None" = None
     # The batch's per-row tree structure (a ``TreeVerifyContext``, filled for
     # this step) when it verifies trees, for tree-aware attention builders.
@@ -574,9 +572,6 @@ def prepare_tree_inputs(
     query_start_loc: torch.Tensor,
     seq_lens: torch.Tensor,
     prefill_len: torch.Tensor,
-    cu_num_logits: torch.Tensor,
-    logits_indices: torch.Tensor,
-    trees: "Sequence[TreeDraft | None]",
     num_new_sampled_tokens: int = 1,
     tree_batch: tuple[torch.Tensor, ...] | None = None,
 ) -> None:
@@ -617,14 +612,10 @@ def prepare_tree_inputs(
         query_start_loc: [num_reqs + 1] int32.
         seq_lens: [num_reqs] int32.
         prefill_len: [max_num_reqs] int32.
-        cu_num_logits: [num_reqs + 1] int32.
-        logits_indices: [total_num_logits] int64 (unused on the device path).
-        trees: [num_reqs] per-request TreeDraft or None (unchanged; consumed
-            by the CPU reference path).
         num_new_sampled_tokens: anchor rows per request (1 for LLM).
-        tree_batch: required ``(token_ids, depths, widths)`` batched device
-            tensors of ``trees`` (``[R, W]`` row-strided / ``[R]``). Node
-            arenas are their column index.
+        tree_batch: required batched device tree tensors
+            ``(token_ids, depths, widths)`` (``[R, W]`` row-strided /
+            ``[R]``); node arenas are their column index.
 
     """
     num_reqs = idx_mapping.shape[0]

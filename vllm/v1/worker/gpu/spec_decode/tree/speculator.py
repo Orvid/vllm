@@ -163,9 +163,7 @@ class TreeSpeculatorMixin:
         selector = self.tree_selector
         return selector.logp[:num_reqs], selector.depths[:num_reqs]
 
-    def profile_draft_ms(
-        self, num_reqs: int, gpu_ms: Any
-    ) -> float:
+    def profile_draft_ms(self, num_reqs: int, gpu_ms: Any) -> float:
         """GPU time of the drafter's FULL graph for ``num_reqs`` (0 if the
         drafter has no graph at that size)."""
         manager = self.query_cudagraph_manager

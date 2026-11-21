@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import tree_batch_from_stashed
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
     TreeBatch,
@@ -210,7 +211,7 @@ def test_manager_sample_drives_the_walk_without_the_runner():
     torch.manual_seed(0)
     logits = torch.randn(1 + B, vocab, device=DEVICE)
     tree = _tree(token=1)
-    tree_batch = TreeBatch.from_stashed(
+    tree_batch = tree_batch_from_stashed(
         [
             SimpleNamespace(
                 token_ids=tree.token_ids[0].tolist(),
@@ -239,8 +240,6 @@ def test_manager_module_never_imports_the_runner():
     import inspect
 
     src = inspect.getsource(
-        importlib.import_module(
-            "vllm.v1.worker.gpu.spec_decode.tree.verification"
-        )
+        importlib.import_module("vllm.v1.worker.gpu.spec_decode.tree.verification")
     )
     assert "worker.gpu.model_runner" not in src

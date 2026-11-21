@@ -36,15 +36,48 @@ from tests.v1.attention.utils import (
 from vllm.config import set_current_vllm_config
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.flex_attention import (
+    BlockSparsityHint,
     FlexAttentionImpl,
     FlexAttentionMetadata,
     FlexAttentionMetadataBuilder,
-)
-from vllm.v1.kv_cache_interface import KVCacheLayout
-from vllm.v1.worker.gpu.spec_decode.tree.attention import (
-    attach_tree_flex_mask,
     build_flex_tree_mask,
 )
+from vllm.v1.kv_cache_interface import KVCacheLayout
+
+
+def attach_tree_flex_mask(
+    metadata: FlexAttentionMetadata,
+    num_reqs: int,
+    C_per_req,
+    words,
+    B: int,
+    window: int | None = None,
+    depths=None,
+    mask_mod=None,
+    hint: BlockSparsityHint | None = None,
+) -> None:
+    """Attach the tree mask to a built ``FlexAttentionMetadata`` (the test
+    path: the production flex builder attaches it in ``build`` itself)."""
+    if mask_mod is None or hint is None:
+        mask_mod, hint = build_flex_tree_mask(
+            num_reqs,
+            C_per_req,
+            words,
+            B,
+            metadata.doc_ids,
+            window=window,
+            depths=depths,
+        )
+    metadata.logical_mask_mod = mask_mod
+    metadata.block_sparsity_hint = hint
+    if window is not None:
+        # The tree mask carries the (positional) window itself.
+        metadata.sliding_window = None
+    metadata.mask_mod = metadata.get_mask_mod()
+    if metadata.direct_build:
+        metadata.block_mask = metadata._build_block_mask_direct()
+    else:
+        metadata.block_mask = metadata.build_block_mask()
 
 
 def _manual_matrix(C: int, words: list[int], B: int) -> torch.Tensor:

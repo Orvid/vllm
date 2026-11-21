@@ -127,6 +127,14 @@ def _run(batch: dict[str, torch.Tensor]) -> None:
         # The device rewrite consumes the batched tree_batch; the CPU
         # reference takes the per-request trees only.
         kwargs["tree_batch"] = (tok, dep, torch.from_numpy(widths).to(device))
+    else:
+        # The CPU reference still mirrors the full old signature (including
+        # the logits_indices fill the device path no longer does).
+        kwargs.update(
+            cu_num_logits=batch["cu_num_logits"],
+            logits_indices=batch["logits_indices"],
+            trees=trees,
+        )
     call(
         batch["input_ids"],
         batch["positions"],
@@ -136,9 +144,6 @@ def _run(batch: dict[str, torch.Tensor]) -> None:
         batch["query_start_loc"],
         batch["seq_lens"],
         batch["prefill_len"],
-        batch["cu_num_logits"],
-        batch["logits_indices"],
-        trees,
         **kwargs,
     )
 

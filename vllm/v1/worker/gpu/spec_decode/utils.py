@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -11,9 +10,6 @@ from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds, StashedTree
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np
 from vllm.v1.worker.gpu.input_batch import InputBatch
-
-if TYPE_CHECKING:
-    pass
 
 logger = init_logger(__name__)
 
@@ -60,9 +56,6 @@ class DraftTokensHandler:
         self.req_ids: list[str] = []
         self.draft_tokens_np: np.ndarray | None = None
         self.num_draft_tokens: int = 0
-        # Per-request stashed tree (parallel to req_ids), or None for the plain
-        # draft-token path. Trees ride along with the token ids into the
-        # scheduler for the next-step verify.
         # Batched worker->scheduler tree carry. ``self._tree_packed_np`` holds
         # one step's whole tree batch (packed ``[R, 4 * W + 1]`` int64 rows:
         # tokens | depths | parents | words | num_nodes) staged by one async
@@ -169,8 +162,7 @@ class DraftTokensHandler:
         W = self._tree_arr_w
         rows = packed.tolist()
         out: list[StashedTree | None] = [
-            StashedTree(token_ids=row[:W], parents=row[2 * W : 3 * W])
-            for row in rows
+            StashedTree(token_ids=row[:W], parents=row[2 * W : 3 * W]) for row in rows
         ]
         self._tree_pending = False
         self._tree_packed_np = None

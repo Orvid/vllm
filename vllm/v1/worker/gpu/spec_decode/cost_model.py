@@ -43,6 +43,7 @@ def build_step_cost_table(
     curve: Sequence[tuple[int, float]],
     limit: int,
     cudagraph_limit: int = 0,
+    interpolate_everywhere: bool = False,
 ) -> np.ndarray:
     """Dense ``[limit + 1]`` cost table from ``(size, ms)`` samples.
 
@@ -51,22 +52,24 @@ def build_step_cost_table(
     would invent marginal per-token costs that do not exist within a pad
     bucket. Above the limit nothing pads, so cost is continuous (interpolate
     only between samples that are themselves past the limit: crossing the
-    limit loses cudagraphs entirely, a genuine discontinuity). Without a
-    capture limit nothing pads anywhere, so the whole table interpolates.
-    Past the last sample the table extrapolates linearly, and samples are
-    rectified with ``np.maximum.accumulate`` so a later sample never undercuts
-    an earlier one.
+    limit loses cudagraphs entirely, a genuine discontinuity). When
+    ``interpolate_everywhere`` is set (or there is no capture limit at all on
+    the width-table path), the whole table interpolates. Past the last sample
+    the table extrapolates linearly, and samples are rectified with
+    ``np.maximum.accumulate`` so a later sample never undercuts an earlier
+    one.
     """
     xs, ys = np.asarray(curve, dtype=np.float64).T
     ys = np.maximum.accumulate(ys)
     values = np.arange(limit + 1)
-    if cudagraph_limit:
+    if not interpolate_everywhere:
         idx = np.searchsorted(xs, values, side="left")
         result = ys[np.minimum(idx, len(xs) - 1)]
-        smooth = values > cudagraph_limit
-        above = xs > cudagraph_limit
-        if smooth.any() and above.any():
-            result[smooth] = np.interp(values[smooth], xs[above], ys[above])
+        if cudagraph_limit:
+            smooth = values > cudagraph_limit
+            above = xs > cudagraph_limit
+            if smooth.any() and above.any():
+                result[smooth] = np.interp(values[smooth], xs[above], ys[above])
     else:
         result = np.interp(values, xs, ys)
     if len(xs) > 1:
@@ -84,15 +87,19 @@ def build_width_cost_table(
 ) -> np.ndarray:
     """Dense ``[len(widths), max_num_reqs + 1]`` step-cost table from profiled
     ``(width, num_reqs) -> ms`` samples, one ``build_step_cost_table`` per
-    width, then the monotone-axis and floor clamps: a wider verify never costs
-    less, and profiling noise must not say otherwise."""
+    width (interpolating everywhere, as the width profile always did), then
+    the monotone-axis and floor clamps: a wider verify never costs less, and
+    profiling noise must not say otherwise."""
     table = np.zeros((len(widths), max_num_reqs + 1), dtype=np.float64)
     for j, w in enumerate(widths):
         pts = sorted((n, ms) for (ww, n), ms in samples.items() if ww == w)
         if not pts:
             continue
         table[j] = build_step_cost_table(
-            pts, max_num_reqs, cudagraph_limit=cudagraph_limit
+            pts,
+            max_num_reqs,
+            cudagraph_limit=cudagraph_limit,
+            interpolate_everywhere=True,
         )
     return np.maximum(np.maximum.accumulate(table, axis=0), 1e-3)
 

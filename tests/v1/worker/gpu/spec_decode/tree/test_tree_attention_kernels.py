@@ -20,7 +20,7 @@ from vllm.v1.attention.ops.tree_attention import (
     tree_local_attention,
     tree_local_context_lens,
 )
-from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="needs a GPU"

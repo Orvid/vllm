@@ -199,9 +199,7 @@ def _verify_trees(
 
 
 @pytest.mark.parametrize("use_cuda_graph", [False, True])
-def test_backend_verifies_trees_fa4(
-    use_cuda_graph, qwen3_config_path, workspace_init
-):
+def test_backend_verifies_trees_fa4(use_cuda_graph, qwen3_config_path, workspace_init):
     """FA4 verifies trees through the same split path as FA2/FA3: the FA4
     branch of ``flash_attn_varlen_func`` passes the tree context lengths and
     page table straight through, and the merge reads FA4's per-head LSE

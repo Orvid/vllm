@@ -4,7 +4,6 @@
 from typing import Any
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import is_quantized_kv_cache
@@ -96,7 +95,7 @@ def get_flash_attn_version(
 
         assert device_capability is not None
 
-        # 1. default version depending on platform.
+        # 1. default version depending on platform
         if device_capability.major == 9 and is_fa_version_supported(3):
             # Hopper (SM90): prefer FA3
             fa_version = 3
@@ -108,6 +107,8 @@ def get_flash_attn_version(
             fa_version = 2
 
         # 2. override if passed by environment or config
+        from vllm.config import get_current_vllm_config_or_none
+
         vllm_config = get_current_vllm_config_or_none()
         if (
             vllm_config is not None

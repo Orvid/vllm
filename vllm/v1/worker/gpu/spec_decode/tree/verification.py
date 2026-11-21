@@ -31,6 +31,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 from vllm.v1.attention.ops.tree_indexed import tree_accept_depth_cap
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -53,7 +54,6 @@ from vllm.v1.worker.gpu.spec_decode.tree.compaction import (
     TreeKVCompaction,
     tree_kv_segments,
 )
-from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
 from vllm.v1.worker.gpu.spec_decode.tree.mixers import TreeRecurrentLayers
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeBatch
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
@@ -69,17 +69,12 @@ def tree_ensure_staged(
 ) -> None:
     """Fail closed when a tree decode batch schedules drafts without trees.
 
-    The sampler dispatch branches on ``input_batch.tree_batch``: a tree batch whose
-    drafts arrived without any stashed tree (``use_trees`` False) would
-    otherwise fall through to the chain ``RejectionSampler``. Tree verification
-    never populates ``draft_logits``, so at T>0 a chain rejection is against
-    a meaningless ``q``. A tree decode batch must always
-    carry its trees; a batch that legitimately has none this step is the
-    treeless/prefill path, which schedules no drafts (``num_draft_tokens ==
-    0``) and takes the sampler path before this guard. The header guard only
-    fires for a TREE-enabled tree verification (``use_tree()``), so chain methods
-    (eagle/dflash, and tree-off verification) that reject with real draft_logits are
-    untouched.
+    Tree verification never populates ``draft_logits``, so a tree batch
+    without its stashed trees cannot fall back to the chain rejection
+    sampler (its ``q`` would be meaningless). A step that legitimately has
+    no trees is the treeless/prefill path, which schedules no drafts and
+    reaches the sampler before this guard; anything else that scheduled
+    drafts must have staged its trees.
     """
     if use_tree and num_draft_tokens > 0 and not trees_staged:
         raise RuntimeError(
@@ -456,8 +451,7 @@ class TreeVerificationManager:
             recurrent = {
                 name: layer
                 for name, layer in static_forward_context.items()
-                if isinstance(layer, MambaBase)
-                and name not in draft_attn_layer_names
+                if isinstance(layer, MambaBase) and name not in draft_attn_layer_names
             }
             if recurrent:
                 if self.use_pp:
@@ -492,7 +486,9 @@ class TreeVerificationManager:
         self.speculator.bind_verifier(self.tree_verifier)
 
     def init_kv_cache(
-        self, kv_cache_config: KVCacheConfig, kv_views_by_name: dict[str, Any],
+        self,
+        kv_cache_config: KVCacheConfig,
+        kv_views_by_name: dict[str, Any],
         is_profiling: bool,
     ) -> None:
         """Bind the KV cache: the recurrent layers' cache groups and the
@@ -612,11 +608,10 @@ class TreeVerificationManager:
                 compaction.compact(
                     torch.where(keep, num_sampled, 1),
                     accepted_arenas,
-                    tree_batch.drafts,
                     tree_anchors,
                     block_tables,
                     num_reqs,
-                    tree_batch=tree_batch,
+                    tree_batch,
                 )
         if tree_packed is not None:
             if self.tree_store is None:
@@ -765,15 +760,7 @@ class TreeVerificationManager:
         # graphs); the table extrapolates linearly beyond.
         max_tokens = min(
             self.max_num_tokens,
-            2
-            * (
-                getattr(
-                    self.vllm_config.compilation_config,
-                    "max_cudagraph_capture_size",
-                    0,
-                )
-                or 0
-            ),
+            2 * (self.vllm_config.compilation_config.max_cudagraph_capture_size or 0),
         )
 
         draft_ms: dict[int, float] = {}
@@ -791,9 +778,7 @@ class TreeVerificationManager:
                 num_tokens = num_reqs * query_len
                 if num_tokens > max_tokens and num_reqs > 1:
                     break
-                step = functools.partial(
-                    dummy_step, num_tokens, query_len, context_len
-                )
+                step = functools.partial(dummy_step, num_tokens, query_len, context_len)
                 hidden_states = step()[0]
                 desc = cudagraph_manager.dispatch(
                     num_reqs, num_tokens, query_len, num_active_loras=0
@@ -828,8 +813,7 @@ class TreeVerificationManager:
                 ctl.widths,
                 self.max_num_reqs,
                 cudagraph_limit=(
-                    self.vllm_config.compilation_config.max_cudagraph_capture_size
-                    or 0
+                    self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
                 ),
             )
         )
@@ -912,9 +896,10 @@ class TreeVerificationManager:
         entries trees keep in scratch, and the node budget the scratch is
         based on."""
         layer_segments: dict[str, tuple[int, ...]] = {}
-        for name, layer in (
-            self.vllm_config.compilation_config.static_forward_context.items()
-        ):
+        for (
+            name,
+            layer,
+        ) in self.vllm_config.compilation_config.static_forward_context.items():
             dtype = getattr(layer, "kv_cache_dtype", None) or getattr(
                 getattr(layer, "cache_config", None), "cache_dtype", None
             )
@@ -935,7 +920,7 @@ class TreeVerificationManager:
     def _init_tree_compaction(self) -> None:
         """Build the accepted-KV compactor once the real KV caches exist.
 
-        Runs at the end of ``bind_kv_cache`` (the real KV cache, not the
+        Runs at the end of KV-cache binding (the real KV cache, not the
         minimal profiling one), carving the persistent buffers out of the
         profiling-phase reservation (``tree_compaction_storage``) so the
         compactor's GPU footprint is exactly the reserved bytes and serving
@@ -990,9 +975,8 @@ class TreeVerificationManager:
         # back to the host.
         num_sampled = verifier.num_sampled[: input_batch.num_reqs]
         tree_batch = input_batch.tree_batch
-        if tree_batch is None or not tree_batch.drafts:
+        if tree_batch is None or not tree_batch.widths_np[: input_batch.num_reqs].any():
             return
-        trees = tree_batch.drafts
         compaction = self.tree_compaction
         if compaction is None:
             # The real compactor is built inside ``initialize_kv_cache`` from
@@ -1010,11 +994,10 @@ class TreeVerificationManager:
         compaction.compact(
             num_sampled,
             verifier.accepted_arenas,
-            trees,
             self.req_states.num_computed_tokens.gpu,
             block_tables,
             input_batch.num_reqs,
-            tree_batch=input_batch.tree_batch,
+            input_batch.tree_batch,
             idx_mapping=input_batch.idx_mapping,
         )
 
@@ -1026,8 +1009,8 @@ class TreeVerificationManager:
         Runs the same per-request logits pipeline ordinary decoding uses
         (logits processors, min_p, temperature, top-k/top-p) on the verify
         block, then gathers each request's processed rows (row 0 = anchor, row
-        ``1 + arena`` = node ``arena``) into ``[num_reqs, 1 + B, vocab]`` and
-        runs the TreeVerifier, which softmaxes and draws one token per depth.
+        ``1 + arena`` = node ``arena``) into ``[num_reqs, 1 + B, vocab]``,
+        draws every row, and walks each request's tree over the drawn rows.
         Emits the rejection-sampler output contract unchanged (``sampled [R,
         1 + B]`` / ``num_sampled [R]``) so ``get_num_sampled_and_rejected``
         and ``postprocess_sampled`` consume it as-is. Requests without a
@@ -1037,7 +1020,6 @@ class TreeVerificationManager:
         """
         tree_batch = input_batch.tree_batch
         assert tree_batch is not None
-        trees = tree_batch.drafts
         assert self.tree_verifier is not None
         assert self.sampler is not None
         num_reqs = input_batch.num_reqs
@@ -1050,8 +1032,10 @@ class TreeVerificationManager:
             "tree verify requires the host cu_num_logits mirror; "
             "make_input_batch must fill cu_num_logits_np"
         )
-        b_vals = [t.token_ids.shape[0] if t is not None else 0 for t in trees]
-        b_max = max(b_vals)
+        # Per-request node counts from the batch's host widths (the per-request
+        # ``drafts`` views carry the same values).
+        b_vals = [int(b) for b in tree_batch.widths_np[:num_reqs]]
+        b_max = max(b_vals, default=0)
 
         # Tree-correct accepted-chain context for the additive logits
         # processors: each verify row carries its own accepted-prefix chain

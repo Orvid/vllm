@@ -25,7 +25,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.tree.context import TreeCommit
+from vllm.v1.attention.ops.tree_context import TreeCommit
 
 
 @runtime_checkable

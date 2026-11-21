@@ -4,9 +4,10 @@
 
 After the tree verify accepts a chain, each accepted node's K/V still lives at
 its scattered tree-block slot ``C + 1 + arena`` while inference reads context
-by ``position -> slot`` (slot ``C + depth``). ``compact_accepted_chain`` copies
-the accepted chain's K/V to those canonical slots and zeroes the stale
-scattered slots so rejected sibling K/V is never readable.
+by ``position -> slot`` (slot ``C + depth``). The compactor (see
+``TreeKVCompaction``) relocates the accepted chain's K/V to those canonical
+slots and zeroes the stale scattered slots so rejected sibling K/V is never
+readable.
 """
 
 from collections.abc import Sequence
@@ -343,11 +344,11 @@ def _buffer_layout(
 class TreeKVCompaction:
     """Batched, host-sync-free compaction of one step's accepted chains.
 
-    Vectorizes what ``compact_accepted_chain`` does per (request, group,
-    layer) into a fixed-shape per-step plan (built by one small triton kernel
-    per kv-cache group) and two fixed-shape triton launches (one gather, one
-    fused scatter + stale-zero) that cover every layer of every group in a
-    single grid. All per-(request, group) host syncs and the many-small-launch
+    Vectorizes the per-(request, group, layer) chain move into a fixed-shape
+    per-step plan (built by one small triton kernel per kv-cache group) and
+    two fixed-shape triton launches (one gather, one fused scatter +
+    stale-zero) that cover every layer of every group in a single grid. All
+    per-(request, group) host syncs and the many-small-launch
     fan-out of the correctness-first wiring are gone; the whole step is
     device-only and every buffer below is persistent (refreshed in place,
     never allocated on the hot path) — the pattern the CUDA-graph
@@ -785,26 +786,14 @@ class TreeKVCompaction:
         self._bt_args = (key, args)
         return args  # type: ignore[return-value]
 
-    def _build_tree_depths(self, trees: Sequence[Any], R: int) -> Tensor:
-        td = self._tree_depth[:R].zero_()
-        for r, tree in enumerate(trees):
-            if tree is None:
-                continue
-            d = tree.depths
-            n = min(d.numel(), self._arena_w)
-            if n:
-                td[r, :n].copy_(d[:n])
-        return td
-
     def compact(
         self,
         num_sampled: Tensor,
         accepted_arenas: Tensor,
-        trees: Sequence[Any],
         num_computed: Tensor,
         block_tables: Sequence[Tensor],
         R: int,
-        tree_batch: Any = None,
+        tree_batch: Any,
         idx_mapping: Tensor | None = None,
     ) -> None:
         """Relocate one step's accepted chains for ``R`` requests.
@@ -820,14 +809,12 @@ class TreeKVCompaction:
                 verifier's ``num_sampled``).
             accepted_arenas: ``[max_reqs, 1 + W]`` int64 accepted arena per
                 chain depth per request (``-1`` = none).
-            trees: Per-request ``TreeDraft`` (or ``None``); provides each
-                request's node depths indexed by arena.
             num_computed: int32 anchor block-slot ``C`` per request: ``[R]`` in
                 batch order, or per request state when ``idx_mapping`` is set.
             block_tables: Per-group int32 block tables ``[R, num_blocks]``.
             R: Number of requests.
-            tree_batch: optional ``TreeBatch`` form of ``trees``; when given,
-                the has-tree flags and depths are read from it in place.
+            tree_batch: The step's ``TreeBatch``; its widths (``> 0`` = has a
+                tree) and per-arena node depths are read from it in place.
             idx_mapping: optional ``[R]`` batch -> ``num_computed`` row.
 
         """
@@ -840,19 +827,11 @@ class TreeKVCompaction:
             )
         W = self._W
         a = R * W
-        if tree_batch is not None:
-            # Read the batch's widths (> 0 = has a tree) and per-arena depths
-            # in place.
-            has_tree = tree_batch.widths
-            depth = tree_batch.depths
-            depth_w = min(depth.shape[1], self._arena_w)
-        else:
-            has_tree = self._has_tree[:R].zero_()
-            for r, tree in enumerate(trees[:R]):
-                if tree is not None:
-                    has_tree[r] = True
-            depth = self._build_tree_depths(trees, R)
-            depth_w = self._arena_w
+        # Read the batch's widths (> 0 = has a tree) and per-arena depths in
+        # place.
+        has_tree = tree_batch.widths
+        depth = tree_batch.depths
+        depth_w = min(depth.shape[1], self._arena_w)
         if idx_mapping is None:
             idx_mapping = torch.arange(R, dtype=torch.int32, device=num_sampled.device)
         bt_ptrs, bt_strides, bt_nbs, bt_bss, ratios = self._block_table_args(

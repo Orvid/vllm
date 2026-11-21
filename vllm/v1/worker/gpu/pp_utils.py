@@ -259,9 +259,9 @@ class PPHandler:
                     # 0: the full width (no adaptive width).
                     relay[:, -1].zero_()
                 else:
-                    relay[:, -1] = torch.from_numpy(
-                        tree_widths.astype(np.int64)
-                    ).to(self.device)
+                    relay[:, -1] = torch.from_numpy(tree_widths.astype(np.int64)).to(
+                        self.device
+                    )
                 torch.distributed.broadcast(
                     relay, src=self.last_rank, group=self.broadcast_group
                 )

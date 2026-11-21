@@ -125,7 +125,6 @@ def test_no_tree_path_returns_placeholders_unchanged():
     assert res.spec_tree_draft is None
 
 
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_tree_draft_carry_through_handler_batched():
     """The packed tree carry (worker -> scheduler) must produce the

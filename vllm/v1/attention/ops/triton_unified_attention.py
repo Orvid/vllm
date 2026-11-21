@@ -15,7 +15,10 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.ops.tree_attention import _TREE_MASK_SPAN as TREE_MASK_SPAN
+from vllm.v1.attention.ops.tree_attention import (
+    _TREE_MASK_SPAN,
+    TREE_MASK_SPAN,
+)
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
     apply_softcap,
@@ -561,11 +564,9 @@ def kernel_unified_attention(
             back = (query_abs_pos - seq_offset[None, :]).to(tl.int64)
             bit = (
                 tree_words[:, None]
-                >> tl.minimum(tl.maximum(back, 0), TREE_MASK_SPAN - 1)
+                >> tl.minimum(tl.maximum(back, 0), _TREE_MASK_SPAN - 1)
             ) & 1
-            seq_mask = seq_mask & (
-                (back >= TREE_MASK_SPAN) | (bit != 0)
-            )
+            seq_mask = seq_mask & ((back >= _TREE_MASK_SPAN) | (bit != 0))
             if TREE_WINDOW > 0:
                 seq_mask = seq_mask & ((back - tree_delta[:, None]) < TREE_WINDOW)
 

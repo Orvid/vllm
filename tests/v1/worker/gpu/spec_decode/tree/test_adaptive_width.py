@@ -9,10 +9,8 @@ import pytest
 import torch
 
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.worker.gpu.spec_decode.tree.adaptive_width import (
-    TreeWidthController,
-    build_cost_table,
-)
+from vllm.v1.worker.gpu.spec_decode.cost_model import build_width_cost_table
+from vllm.v1.worker.gpu.spec_decode.tree.adaptive_width import TreeWidthController
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -79,7 +77,9 @@ def test_select_trades_acceptance_against_cost(narrow_cost, expected):
     """Width 4 adds ~0.27 expected tokens per request (the exp(logp) prior on
     the two doubtful nodes): worth it at equal cost, not at double the cost."""
     ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE)
-    ctl.set_cost_table(build_cost_table({(2, 1): narrow_cost, (4, 1): 1.0}, [2, 4], 4))
+    ctl.set_cost_table(
+        build_width_cost_table({(2, 1): narrow_cost, (4, 1): 1.0}, [2, 4], 4)
+    )
     _record(ctl, [0, 1])
     assert ctl.select(np.array([0, 1])) == expected
 
@@ -89,7 +89,7 @@ def test_measured_step_time_moves_the_width_choice():
     tokens; measured 3 ms steps at width 4 correct its cost until width 2
     is the better trade."""
     ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE)
-    ctl.set_cost_table(build_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
+    ctl.set_cost_table(build_width_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
     _record(ctl, [0])
     assert ctl.select(np.array([0])) == 4
     for _ in range(300):
@@ -104,7 +104,7 @@ def test_a_badly_profiled_width_is_corrected_within_a_few_steps():
     learns that the profile underpriced it (e.g. MoE rows that reach far more
     experts than the profile's dummy tokens)."""
     ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE)
-    ctl.set_cost_table(build_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
+    ctl.set_cost_table(build_width_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
     for ms in (2.5, 2.5, 2.5):
         ctl.observe_step_time(1, 1, ms)
     assert ctl.cost_delta_ms[1] == pytest.approx(1.5)
@@ -114,7 +114,7 @@ def test_one_outlier_step_moves_a_settled_cost_a_bounded_amount():
     """Once a width has settled, an interval spanning other work (say a
     prefill) counts as at most 3x the prediction, at the EMA weight."""
     ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE)
-    ctl.set_cost_table(build_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
+    ctl.set_cost_table(build_width_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
     for _ in range(64):
         ctl.observe_step_time(0, 1, 1.0)
     ctl.observe_step_time(0, 1, 1000.0)
@@ -140,7 +140,7 @@ def test_rarely_verified_widths_are_explored():
     """A width ruled out by a misleading early cost still gets verified now
     and then until it has enough samples to be judged."""
     ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE)
-    ctl.set_cost_table(build_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
+    ctl.set_cost_table(build_width_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
     ctl.observe_step_time(0, 1, 50.0)  # width 2 looks 50x dearer
     _record(ctl, [0])
     chosen = [ctl.select(np.array([0])) for _ in range(64)]
@@ -150,7 +150,7 @@ def test_rarely_verified_widths_are_explored():
 
 def test_new_request_never_reads_previous_occupant_curve():
     ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE)
-    ctl.set_cost_table(build_cost_table({(2, 1): 0.5, (4, 1): 1.0}, [2, 4], 4))
+    ctl.set_cost_table(build_width_cost_table({(2, 1): 0.5, (4, 1): 1.0}, [2, 4], 4))
     _record(ctl, [0])
     ctl.add_request(0)
     # The landed row is the previous occupant's and no curve has been seen

@@ -78,8 +78,6 @@ NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
 DSparkModelTypes = Literal["dspark"]
 TreeSelectionMethod = Literal["df2t"]
-# Methods whose drafters propose every draft position in parallel, so their
-# per-position candidates can be selected into a tree.
 EagleModelTypes = Literal[
     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
 ]
@@ -2042,9 +2040,7 @@ class SpeculativeConfig:
         budget = (
             self.tree_budget if self.tree_budget is not None else self.max_tree_budget
         )
-        return max(
-            _DEFAULT_FLOOR, min(self.nodes_ceiling, round(self.tree_s * budget))
-        )
+        return max(_DEFAULT_FLOOR, min(self.nodes_ceiling, round(self.tree_s * budget)))
 
     @property
     def tree_decode_width(self) -> int:
@@ -2154,9 +2150,7 @@ class SpeculativeConfig:
             )
         if self.max_tree_depth is None:
             # The drafter's declared max depth is its per-step draft count:
-            # the tree cannot accept deeper than the drafter drafts. (The
-            # draft checkpoint's dflash_config.block_size used to pin this
-            # here; the drafter's depth is ``num_speculative_tokens``.)
+            # the tree cannot accept deeper than the drafter drafts.
             self.max_tree_depth = self.num_speculative_tokens
         if self.max_tree_depth > self.num_speculative_tokens:
             raise ValueError("max_tree_depth must be <= num_speculative_tokens")

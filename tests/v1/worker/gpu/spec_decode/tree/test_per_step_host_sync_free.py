@@ -246,7 +246,6 @@ def test_df2t_per_step_verify_path_is_host_sync_free(uniform):
     seq_lens = torch.ones(num_reqs, dtype=torch.int32, device=device) * 100
     prefill_len = torch.zeros(num_reqs, dtype=torch.int32, device=device)
     cu = torch.tensor(cu_np, dtype=torch.int32, device=device)
-    logits_indices = torch.zeros(total_logits, dtype=torch.int64, device=device)
 
     cu_np_ib = cu_np
 
@@ -282,9 +281,6 @@ def test_df2t_per_step_verify_path_is_host_sync_free(uniform):
             qsl,
             seq_lens,
             prefill_len,
-            cu,
-            logits_indices,
-            tree_batch.drafts,
             tree_batch=(tree_batch.token_ids, tree_batch.depths, tree_batch.widths),
         )
         ib.tree_batch = tree_batch
@@ -335,8 +331,6 @@ def test_df2t_verify_layout_rewrite_is_host_sync_free():
     qsl = torch.tensor(
         [0] + list(np.cumsum(num_logits)), dtype=torch.int32, device=device
     )
-    cum = np.cumsum([n - 1 for n in num_logits])
-    cu = torch.tensor([0] + list(cum), dtype=torch.int32, device=device)
     positions = torch.arange(total, dtype=torch.int64, device=device)
     slot = positions.clone()
     input_ids = torch.zeros(total, dtype=torch.int32, device=device)
@@ -344,7 +338,6 @@ def test_df2t_verify_layout_rewrite_is_host_sync_free():
     last = torch.full((num_reqs,), 3, dtype=torch.int32, device=device)
     seq_lens = torch.ones(num_reqs, dtype=torch.int32, device=device) * 50
     prefill = torch.zeros(num_reqs, dtype=torch.int32, device=device)
-    li = torch.zeros(total, dtype=torch.int64, device=device)
     # The device rewrite consumes the batched tree_batch; pack it the way the
     # runner does (prepare_tree_inputs packs nothing itself).
     widths = np.array(
@@ -367,9 +360,6 @@ def test_df2t_verify_layout_rewrite_is_host_sync_free():
             qsl,
             seq_lens,
             prefill,
-            cu,
-            li,
-            trees,
             tree_batch=(tok_t, dep_t, torch.from_numpy(widths).to(device)),
         )
     assert cnt.counts == {

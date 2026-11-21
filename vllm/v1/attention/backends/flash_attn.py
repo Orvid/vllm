@@ -635,10 +635,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
     )
     supports_update_block_table: bool = True
     # Every flash-attention version verifies trees through the same split
-    # path (a causal pass and a context pass merged by log-sum-exp); the
-    # version is declared per instance, never per class body, so an
-    # import-time platform-default read cannot silently veto a
-    # config-selected version.
+    # path (a causal pass and a context pass merged by log-sum-exp).
     supports_tree_verify: ClassVar[bool] = True
 
     @classmethod
@@ -741,6 +738,20 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 vllm_config.scheduler_config.max_num_seqs,
                 dtype=torch.int32,
                 device=device,
+            )
+            # Size the tree split's merge buffer past every captured decode
+            # shape: an eager mixed step (a prefill chunk plus tree requests)
+            # can exceed the capture sizes, and workspace growth is forbidden
+            # once capture_model locks it.
+            current_workspace_manager().get_simultaneous(
+                (
+                    (
+                        vllm_config.scheduler_config.max_num_batched_tokens,
+                        self.num_heads_q,
+                        self.headdim,
+                    ),
+                    vllm_config.model_config.dtype,
+                ),
             )
 
         if (
@@ -1142,6 +1153,16 @@ class FlashAttentionImpl(AttentionImpl):
 
         self.attn_type = attn_type
         vllm_config = get_current_vllm_config_or_none()
+        if (
+            vllm_config is not None
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.use_tree()
+        ):
+            # Reject offending layers at construction; the tree split forward
+            # used to check them on every step.
+            check_tree_attention_layer(
+                self.sliding_window, self.alibi_slopes, windowed=False
+            )
         uses_kv_cache = attn_type not in (
             AttentionType.ENCODER,
             AttentionType.ENCODER_ONLY,
@@ -1508,9 +1529,6 @@ class FlashAttentionImpl(AttentionImpl):
         a tree request to the request's context unmasked, then attend it to
         the request's own rows under the tree mask and merge the two. Other
         requests run the causal kernel."""
-        check_tree_attention_layer(
-            self.sliding_window, self.alibi_slopes, windowed=False
-        )
         if self.sinks is not None or key is None or value is None:
             raise NotImplementedError(
                 "FlashAttention tree verification does not support attention "

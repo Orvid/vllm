@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton lazy-k-best tree builder.
 
-Runs the same lazy k-best expansion as ``build_tree_naive`` (see
-tree_metadata.py) with one Triton program per request, so the tree you get is
+Runs the same lazy k-best expansion as the test-side reference
+``build_tree_naive`` (see tests/v1/worker/gpu/spec_decode/tree/helpers.py)
+with one Triton program per request, so the tree you get is
 bit-identical to the torch reference: token ids, depths, parents, ancestor
 words, and the per-request node count. Sibling masses are priced with the same
 float64 accumulation as the reference, and the frontier is popped in the

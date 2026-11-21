@@ -18,7 +18,7 @@ def init_speculator(
     """Build the speculator for this config."""
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
-    if getattr(speculative_config, "use_tree", lambda: False)():
+    if speculative_config.use_tree():
         # Tree verification composes onto the drafter: the drafter proposes
         # candidates, the configured selection method shapes the tree.
         from vllm.v1.worker.gpu.spec_decode.tree.speculator import (
@@ -27,7 +27,7 @@ def init_speculator(
 
         drafter_cls = _speculator_class(vllm_config)
         return tree_speculator_class(drafter_cls)(vllm_config, device)
-    if getattr(speculative_config, "use_ngram", lambda: False)():
+    if speculative_config.use_ngram():
         from vllm.v1.worker.gpu.spec_decode.ngram.speculator import (
             NgramGPUSpeculator,
         )

@@ -68,8 +68,7 @@ def _run(cudagraph_mode: str) -> tuple[list[Any], list[Any]]:
     )
     ids = list(out[0].outputs[0].token_ids)
     probs = [
-        {tid: e.logprob for tid, e in row.items()}
-        for row in out[0].outputs[0].logprobs
+        {tid: e.logprob for tid, e in row.items()} for row in out[0].outputs[0].logprobs
     ]
     del llm
     torch.accelerator.empty_cache()

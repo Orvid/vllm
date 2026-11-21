@@ -39,6 +39,7 @@ def assert_t0_parity(
             run.
         ref_probs: same, of the reference run.
         what: label for the assertion messages.
+
     """
     assert len(tree_ids) == len(ref_ids), what
     for r, (g, w) in enumerate(zip(tree_ids, ref_ids)):

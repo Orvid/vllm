@@ -283,9 +283,7 @@ def test_tree_grammar_bitmask_uses_accepted_chain(tokenizer, letters):
     )
 
 
-def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(
-    tokenizer, letters
-):
+def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(tokenizer, letters):
     """A node whose chain is not grammar-valid gets its row masked at the last
     valid ancestor's state, never a permissive row, so the acceptance walk
     cannot take an invalid continuation.

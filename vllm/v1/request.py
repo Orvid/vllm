@@ -182,8 +182,9 @@ class Request:
         self.last_sched_seq = 0
 
         self.spec_token_ids: list[int] = []
-        # Stashed tree for those spec tokens; carried worker -> scheduler
-        # as python lists and scheduled next step into SchedulerOutput.
+        # Stashed tree for those spec tokens; carried worker -> scheduler as
+        # python lists and consumed by the grammar steer / tree trim at
+        # schedule time (it no longer travels in the SchedulerOutput).
         self.tree_draft: StashedTree | None = None
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt

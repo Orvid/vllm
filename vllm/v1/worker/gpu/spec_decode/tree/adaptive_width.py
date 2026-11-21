@@ -37,7 +37,6 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.worker.gpu.spec_decode.cost_model import (
     StepCostTable,
-    build_width_cost_table,
 )
 
 logger = init_logger(__name__)
@@ -418,7 +417,19 @@ class TreeWidthController:
                 self.widths[j],
             )
         self._time_step(j, n, timed)
-        return self.widths[j]
+        width = self.widths[j]
+        if self._tp_size > 1:
+            # Tensor-parallel ranks time their own steps and poll the curve
+            # ring independently, so their choices drift apart; every rank
+            # must verify the same width (their collectives mismatch
+            # otherwise) and draft the same trees. Rank 0 decides: a one-int
+            # tensor broadcast per step.
+            choice = torch.empty(1, dtype=torch.int32, device=self.device)
+            if get_tp_group().rank_in_group == 0:
+                choice[0] = width
+            get_tp_group().broadcast(choice, src=0)
+            width = int(choice[0])
+        return width
 
 
 def default_profile_request_counts(max_num_reqs: int) -> list[int]:
@@ -430,14 +441,3 @@ def default_profile_request_counts(max_num_reqs: int) -> list[int]:
         n = min(max_num_reqs, int(math.ceil(n * 1.5)))
         counts.append(n)
     return sorted(set(counts))
-
-
-def build_cost_table(
-    samples: dict[tuple[int, int], float],
-    widths: list[int],
-    max_num_reqs: int,
-) -> np.ndarray:
-    """Dense ``[len(widths), max_num_reqs + 1]`` step-cost table from profiled
-    ``(width, num_reqs) -> ms`` samples, linear between sampled counts (the
-    shared builder without a cudagraph capture limit)."""
-    return build_width_cost_table(samples, widths, max_num_reqs)

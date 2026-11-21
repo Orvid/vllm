@@ -96,7 +96,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.spec_decode.tree.context import (
+    from vllm.v1.attention.ops.tree_context import (
         TreeCommit,
         TreeVerifyContext,
     )

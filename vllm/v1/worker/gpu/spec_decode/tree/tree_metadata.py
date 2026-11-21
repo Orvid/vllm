@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""TreeDraft: per-request tree node SoA plus a torch reference builder."""
+"""TreeDraft: per-request tree node SoA plus batched TreeBatch forms."""
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.outputs import StashedTree
 
 
 @dataclass
@@ -23,13 +21,14 @@ class TreeDraft:
     # Live node count, shape (R,) integer cuda (batched builder / carry only).
     num_nodes: torch.Tensor | None = None
 
+
 @dataclass
 class TreeBatch:
     """A step's trees as batched ``[R, W]`` device tensors.
 
     One non-blocking host->device upload carries every request's tree, so the
-    per-step consumers (verify-row rewrite, FA4 mask staging, verifier, KV
-    compaction) work on whole-batch tensors instead of per-request slices.
+    per-step consumers (verify-row rewrite, verifier, KV compaction) work on
+    whole-batch tensors instead of per-request slices.
     Rows of requests without a tree are inert: zero width, zero ``num_nodes``,
     parents ``-2`` and zero words.
     """
@@ -111,74 +110,3 @@ class TreeBatch:
             widths_np=widths,
             drafts=drafts,
         )
-
-    @classmethod
-    def from_stashed(
-        cls,
-        stashed: "Sequence[StashedTree | None]",
-        device: str | torch.device,
-    ) -> "TreeBatch | None":
-        """Upload ``[R]`` per-request ``StashedTree`` (batch order), or
-        ``None`` when no request carries a tree."""
-        R = len(stashed)
-        widths = np.fromiter(
-            (len(s.token_ids) if s is not None else 0 for s in stashed),
-            dtype=np.int64,
-            count=R,
-        )
-        W = int(widths.max()) if R else 0
-        if W == 0:
-            return None
-        # One flat int64 upload: [5, R, W] fields, then [R] num_nodes and
-        # [R] widths.
-        flat = np.zeros(5 * R * W + 2 * R, dtype=np.int64)
-        fields = flat[: 5 * R * W].reshape(5, R, W)
-        fields[2] = -2
-        nn = flat[5 * R * W : 5 * R * W + R]
-        flat[5 * R * W + R :] = widths
-        has_nn = np.zeros(R, dtype=bool)
-        for r, s in enumerate(stashed):
-            if s is None:
-                continue
-            n = widths[r]
-            fields[0, r, :n] = s.token_ids
-            # The slim carry keeps only tokens + parents; re-derive the
-            # depths (parent-following) and zero the words.
-            for i, p in enumerate(s.parents):
-                fields[1, r, i] = fields[1, r, p] + 1 if p >= 0 else 1
-            fields[2, r, :n] = s.parents
-            fields[3, r, :n] = np.arange(n)
-            nn[r] = n
-        flat_t = async_tensor_h2d(flat, device=device)
-        fields_t = flat_t[: 5 * R * W].view(5, R, W)
-        nn_t = flat_t[5 * R * W : 5 * R * W + R]
-        nn32 = nn_t.to(torch.int32)
-        drafts: list[TreeDraft | None] = []
-        for r in range(R):
-            n = int(widths[r])
-            if n == 0:
-                drafts.append(None)
-                continue
-            drafts.append(
-                TreeDraft(
-                    token_ids=fields_t[0, r, :n],
-                    depths=fields_t[1, r, :n],
-                    parents=fields_t[2, r, :n],
-                    arena=fields_t[3, r, :n],
-                    words=fields_t[4, r, :n],
-                    num_nodes=nn32[r : r + 1] if has_nn[r] else None,
-                )
-            )
-        return cls(
-            token_ids=fields_t[0],
-            depths=fields_t[1],
-            parents=fields_t[2],
-            arena=fields_t[3],
-            words=fields_t[4],
-            num_nodes=nn_t,
-            widths=flat_t[5 * R * W + R :],
-            widths_np=widths,
-            drafts=drafts,
-        )
-
-

@@ -1,41 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Torch TreeVerifier for tree speculative decoding.
+"""Tree walk verifier for tree speculative decoding.
 
-Implements TRAVERSAL (not rejection) verification, vectorized across requests:
-at the current node, draw ONE token from the fully processed target distribution
-at the current row; descend iff it is a child of the current node in the tree;
-otherwise emit it and stop. The SAME rule emits the bonus token at a leaf after
-a fully accepted path — there is no separate greedy or bonus rule and no second
-draw at any depth, and the drafter's probability buffers are never read.
-
-Conventions mirror the test-tree oracle ``tests/.../reference_verifier.py``
-(``tree_verify_reference``, kept as test material) exactly:
-
-* ``target_logits`` is ``[num_reqs, 1 + B, vocab]`` in verify-layout order: row
-  0 is the anchor, row ``1 + arena`` is tree node ``arena``.
-* ``token_ids``/``parents`` are ``[num_reqs, B]`` per arena index: ``parents
-  [r, i]`` is node ``i``'s parent arena index (``-1`` = child of the anchor).
-  Nodes at or past ``num_nodes[r]`` are padding and can never be matched.
-* ``_processed`` reproduces the reference's per-row convention bit-for-bit:
-  logits/temperature when ``0 < t != 1``, then the vLLM ``apply_top_k_top_p``
-  mask (top-k keeps every logit at least the k-th largest with boundary ties
-  kept; top-p runs after top-k and keeps the smallest descending prefix whose
-  cumulative mass reaches ``top_p``, at least one token), then softmax.
-* ``greedy`` draws ``argmax``, so at T=0 every emitted token equals the argmax
-  at its row (invariant 4); otherwise one categorical sample is drawn per depth.
-  With per-request ``seeds``, each request draws through its own sequential
-  ``torch.Generator`` exactly as the reference does, so a fixed seed is
-  reproducible and bit-identical to ``tree_verify_reference``. A seed of ``-1``
-  selects the global RNG (no generator); the model-runner path passes
-  per-request ``-1`` for unseeded requests and derives per-step seeds for
-  explicitly-seeded ones, so draws are independent across (request, step).
+Implements TRAVERSAL (not rejection) verification with one fused Triton walk
+per request over **pre-drawn** verify rows: the sampler draws one token from
+each verify row's processed distribution up front (so argmax rows give the
+T=0 walk, independent samples the sampled one), and the walk descends a row iff
+its drawn token is a child of the current node, emitting the first mismatch as
+the terminal token. The SAME rule emits the bonus token at a leaf after a fully
+accepted path — there is no separate greedy or bonus rule and no second draw at
+any depth, and the drafter's probability buffers are never read.
 
 The output contract matches the rejection samplers so their plumbing consumes
 it unchanged: ``sampled [num_reqs, 1 + B]`` (int64; ``sampled[r, :num_sampled
 [r]]`` is the accepted draft prefix followed by the single terminal token) and
 ``num_sampled [num_reqs]`` (int32; depth traversed before stopping, i.e. the
-number of emitted tokens, ``num_accepted + 1``).
+number of emitted tokens, ``num_accepted + 1``). The drawing conventions
+(processed distributions, per-request seeding, bit-identical reproducibility)
+and the traversal oracle live with the test-side reference
+``tests/.../reference_verifier.py``.
 """
 
 import torch
@@ -209,4 +192,3 @@ class TreeVerifier:
             ROW_P2=triton.next_power_of_2(self.B + 1),
         )
         return self.sampled[:R, : B + 1], self.num_sampled[:R]
-

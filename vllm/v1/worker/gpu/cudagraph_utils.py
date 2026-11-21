@@ -743,11 +743,17 @@ class ModelCudaGraphManager(CudaGraphManager):
 
                 return ubatch_forward_fn
 
-            if tree_verify is not None and desc.cg_mode == CUDAGraphMode.FULL:
+            # Only FULL graphs capture attention, so only they bake the tree
+            # path into metadata. PIECEWISE graphs run attention outside the
+            # graph with each step's real metadata, which already carries the
+            # step's tree context; setting step_width/has_treeless for them
+            # would size tree kernels for a shape that never replays.
+            capture_tree = tree_verify if desc.cg_mode == CUDAGraphMode.FULL else None
+            if capture_tree is not None:
                 # This graph verifies uniform trees of its query width.
                 query_len = desc.max_query_len or num_tokens // max(num_reqs, 1)
-                tree_verify.step_width = query_len - 1
-                tree_verify.has_treeless = False
+                capture_tree.step_width = query_len - 1
+                capture_tree.has_treeless = False
             attn_metadata, slot_mappings = prepare_inputs_to_capture(
                 num_reqs,
                 num_tokens,
@@ -759,7 +765,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
-                tree_verify=tree_verify,
+                tree_verify=capture_tree,
             )
 
             # Capture with dummy rows marked as padding.
@@ -785,9 +791,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     slot_mapping=slot_mappings,
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
-                    tree_verify=(
-                        tree_verify if desc.cg_mode == CUDAGraphMode.FULL else None
-                    ),
+                    tree_verify=capture_tree,
                 ):
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside
@@ -864,10 +868,11 @@ def prepare_inputs_to_capture(
     input_batch = InputBatch.make_dummy(
         num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
     )
-    if full_cudagraph:
-        # A FULL tree-verify graph bakes each backend's tree path, which reads
-        # the persistent tree context refreshed before every replay.
-        input_batch.tree_verify = tree_verify
+    # ``tree_verify`` is None for every non-FULL capture (the caller passes
+    # the FULL-only ``capture_tree``), so no FULL guard is needed here: a
+    # FULL tree-verify graph bakes each backend's tree path, which reads the
+    # persistent tree context refreshed before every replay.
+    input_batch.tree_verify = tree_verify
     if pcp_manager is not None:
         input_batch = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
 

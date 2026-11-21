@@ -436,6 +436,31 @@ def _rand_chain_batch(R, W, num_blocks, seed):
     return num_sampled, accepted_arenas, num_computed, block_tables, trees
 
 
+def _trees_batch(trees, R):
+    """A TreeBatch-shaped stand-in for the compactor: widths (1 = has a tree)
+    and the per-request depths the compact kernels read in place (per-request
+    prefixes padded to the widest row, as the verifier's batches are)."""
+    widths = torch.tensor(
+        [1 if t is not None else 0 for t in trees],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    w = max((t.depths.numel() if t is not None else 0 for t in trees), default=0) or 1
+    rows = []
+    for t in trees:
+        row = (
+            t.depths
+            if t is not None
+            else torch.zeros(0, dtype=torch.long, device="cuda")
+        )
+        if row.numel() < w:
+            row = torch.cat(
+                [row, torch.zeros(w - row.numel(), dtype=torch.long, device="cuda")]
+            )
+        rows.append(row)
+    return SimpleNamespace(widths=widths, depths=torch.stack(rows))
+
+
 def _old_compact_reference(
     views_by_name,
     group_specs,
@@ -521,10 +546,10 @@ def test_batched_compaction_matches_reference_bit_identical():
         compactor.compact(
             num_sampled,
             accepted_arenas,
-            trees,
             num_computed,
             [block_tables] * len(groups),
             R,
+            _trees_batch(trees, R),
         )
         torch.accelerator.synchronize()
         assert torch.equal(buf, reference), f"seed {seed} diverged"
@@ -577,10 +602,10 @@ def test_batched_compaction_head_major_blocks_match_slot_major():
             compactors[-1].compact(
                 num_sampled,
                 accepted_arenas,
-                trees,
                 num_computed,
                 [block_tables] * len(groups),
                 R,
+                _trees_batch(trees, R),
             )
         torch.accelerator.synchronize()
         for name in slot_major:
@@ -643,10 +668,10 @@ def test_batched_compaction_kernel_blocks_smaller_than_group_blocks():
         TreeKVCompaction(R, W, views, groups, torch.device("cuda")).compact(
             num_sampled,
             accepted_arenas,
-            trees,
             num_computed,
             [block_tables] * len(groups),
             R,
+            _trees_batch(trees, R),
         )
         torch.accelerator.synchronize()
         assert torch.equal(buf, reference), f"seed {seed} diverged"
@@ -688,10 +713,10 @@ def test_batched_compaction_treeless_requests_untouched():
     compactor.compact(
         num_sampled,
         accepted_arenas,
-        trees,
         num_computed,
         [block_tables] * len(groups),
         R,
+        _trees_batch(trees, R),
     )
     torch.accelerator.synchronize()
     assert torch.equal(buf, snapshot)
@@ -813,10 +838,10 @@ def test_batched_compaction_multi_slab_aliasing_at_boundary():
         compactor.compact(
             num_sampled,
             accepted_arenas,
-            trees,
             num_computed,
             [block_tables] * len(groups),
             R,
+            _trees_batch(trees, R),
         )
     torch.accelerator.synchronize()
     bad = (buf != reference).nonzero().flatten()[:12].tolist()
@@ -903,10 +928,10 @@ def test_batched_compaction_multi_slab_random_stress():
             compactor.compact(
                 num_sampled,
                 accepted_arenas,
-                trees,
                 num_computed,
                 [block_tables] * len(groups),
                 R,
+                _trees_batch(trees, R),
             )
         torch.accelerator.synchronize()
         assert torch.equal(buf, reference), f"seed {seed} diverged"
@@ -1091,10 +1116,10 @@ def test_compaction_storage_carving_bit_identical():
     compactor.compact(
         num_sampled,
         accepted_arenas,
-        trees,
         num_computed,
         [block_tables] * len(groups),
         R,
+        _trees_batch(trees, R),
     )
     torch.accelerator.synchronize()
     assert torch.equal(buf, reference), "carved compactor diverged from reference"
@@ -1188,10 +1213,10 @@ def test_batched_compaction_chain_width_vs_arena_span():
     compactor.compact(
         num_sampled,
         accepted_arenas,
-        trees,
         num_computed,
         [block_tables] * len(groups),
         R,
+        _trees_batch(trees, R),
     )
     torch.accelerator.synchronize()
     assert torch.equal(buf, reference), "deep-arena accepted nodes diverged"
@@ -1293,10 +1318,12 @@ def test_compaction_moves_split_slots_and_accepted_scratch_entries():
     compactor.compact(
         torch.tensor([3], dtype=torch.int32, device="cuda"),
         torch.tensor([[-1, 1, 2]], device="cuda"),
-        [SimpleNamespace(depths=torch.tensor([1, 1, 2], device="cuda"))],
         torch.tensor([9], dtype=torch.int32, device="cuda"),
         [token_table, entry_table],
         1,
+        _trees_batch(
+            [SimpleNamespace(depths=torch.tensor([1, 1, 2], device="cuda"))], 1
+        ),
     )
     assert torch.equal(token_cache, expected_token)
     assert torch.equal(entry_cache, expected_entry)

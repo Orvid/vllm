@@ -879,3 +879,71 @@ def test_quantized_head_calls_methods_without_reading_packed_weights(monkeypatch
     for name, module in head.named_modules():
         if isinstance(module, LinearBase):
             assert module.prefix == f"model.lilicorr.{name}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_tree_speculator_composes_and_drafts(monkeypatch):
+    """``tree_speculator_class(LiLiCorrSpeculator)`` composes and its tree
+    draft path builds a packed tree from a ``CandidateHeadProposal``.
+
+    LiLiCorr overrides nothing the tree mixin uses (only load-time wiring
+    and the candidate scorers, both covered above), so the composed class
+    must drive the selector exactly like DFlash2. Verifies the composition,
+    the mixin seams and the selector integration at the unit level; a
+    real-checkpoint engine run stays on the model-suite hardware.
+    """
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+    from vllm.v1.worker.gpu.spec_decode.tree.proposal import CandidateHeadProposal
+    from vllm.v1.worker.gpu.spec_decode.tree.speculator import tree_speculator_class
+
+    def init_base(self, config, device):
+        self.draft_model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                hidden_size=4, dflash_config={"lilicorr_candidate_topk": 4}
+            )
+        )
+        self.max_num_reqs = 2
+        self.num_speculative_steps = 3
+        self.num_query_per_req = 4
+        self.dtype = torch.float32
+        self.parallel_drafting_token_id = 0
+        self.top_k = 4
+
+    monkeypatch.setattr(DFlashSpeculator, "__init__", init_base)
+    tree_cfg = SimpleNamespace(
+        tree_selection="df2t",
+        max_tree_depth=3,
+        tree_budget=8,
+        tree_decode_width=9,
+        tree_lookahead=9,
+        tree_nodes_max=8,
+        tree_candidate_top_k=4,
+        tree_builder_num_warps=2,
+    )
+    spec = tree_speculator_class(LiLiCorrSpeculator)(
+        SimpleNamespace(speculative_config=tree_cfg), torch.device("cuda")
+    )
+    assert isinstance(spec, LiLiCorrSpeculator)
+
+    # The drafter forward needs a loaded model; stub it with the head's own
+    # (already unit-covered) proposal contract.
+    device = torch.device("cuda")
+    ids = (torch.arange(2 * 3 * 4, device=device) % 64).view(2, 3, 4)
+    scores = torch.randn(2, 3, 4, 4, device=device)
+    spec._draft_forward = lambda *a, **k: CandidateHeadProposal(ids, scores)
+    spec._generate_draft(2, 8, {"a": None}, {"a": None}, None)
+
+    packed = spec.latest_tree_packed(2)
+    assert packed is not None
+    assert packed.shape == (2, 4 * 8 + 1)
+    assert packed[:, 4 * 8].tolist() == [8, 8]
+
+    # The generated tree is a valid best-first prefix tree: parents precede
+    # children and every parent is a live node.
+    tree = spec._last_tree
+    assert tree is not None
+    for a, p in enumerate(tree.parents[0, :8].tolist()):
+        assert -1 <= p < a
+    # The tree's own tokens fill the carry; rows past the batch stay zero.
+    assert torch.equal(spec.draft_tokens[:2], tree.token_ids[:2])
+    assert not spec.draft_tokens[2:].any()

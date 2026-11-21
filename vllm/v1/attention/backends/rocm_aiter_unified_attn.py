@@ -200,6 +200,15 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             kv_sharing_target_layer_name,
             sinks,
         )
+        vllm_config = get_current_vllm_config_or_none()
+        if (
+            vllm_config is not None
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.use_tree()
+        ):
+            # Reject offending layers at construction; the unified forward
+            # used to check them on every tree step.
+            check_tree_attention_layer(self.sliding_window, self.alibi_slopes)
         logger.info_once(
             "Using aiter unified attention for RocmAiterUnifiedAttentionImpl"
         )
@@ -352,8 +361,6 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 unified_attention as triton_unified_attention,
             )
 
-            if attn_metadata.tree_mask is not None:
-                check_tree_attention_layer(self.sliding_window, self.alibi_slopes)
             descale_shape = (cu_seqlens_q.shape[0] - 1, key_cache.shape[2])
             triton_unified_attention(
                 q=query[:num_actual_tokens],

@@ -3166,6 +3166,15 @@ class VllmConfig:
                 "dual batch overlap (microbatching) is not supported with "
                 "speculative tree verification."
             )
+        if self.parallel_config.prefill_context_parallel_size > 1:
+            # TreeVerifyContext rows are global batch rows; PCP partitions the
+            # batch without slicing or re-basing the tree context, so the
+            # verify rows, the accepted-arenas relay and the compaction would
+            # address the wrong rank's requests.
+            raise ValueError(
+                "prefill context parallelism is not supported with "
+                "speculative tree verification."
+            )
 
     def _validate_adaptive_verification(self) -> None:
         spec_config = self.speculative_config

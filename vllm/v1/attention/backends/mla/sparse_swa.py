@@ -673,14 +673,13 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     num_tokens=num_decode_tokens,
                     token_offset=0,
                 )
-                tree_verify = common_attn_metadata.tree_verify
-                if tree_verify is not None:
+                if common_attn_metadata.tree_verify is not None:
                     # Tree nodes see their context window and their path,
                     # not the rows before them.
                     fill_tree_window_indices(
                         decode_swa_indices,
                         self.decode_swa_lens,
-                        tree_verify,
+                        common_attn_metadata.tree_verify,
                         num_decode_tokens,
                         slot_mapping,
                         query_start_loc,

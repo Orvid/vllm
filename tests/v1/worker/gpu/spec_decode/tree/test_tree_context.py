@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.tree.context import TreeVerifyContext
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 from vllm.v1.worker.gpu.spec_decode.tree.mixers import TreeRecurrentLayers
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
