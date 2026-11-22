@@ -476,9 +476,10 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # the prefill path and the decode/prefill split stays at the widest
         # decode.
         self.decode_threshold = max_decode_query_len(self.vllm_config)
-        if spec_config is not None and spec_config.use_tree():
-            # A tree verify block (anchor + nodes) is a decode: its rows take
-            # per-row index lists, which keep tree rows apart.
+        if spec_config is not None:
+            # The widest decode is one anchor plus the per-request draft rows
+            # (same as the base for chain methods; the static tree width under
+            # tree verification). Tree rows take per-row index lists.
             self.decode_threshold = max(
                 self.decode_threshold, 1 + spec_config.num_draft_rows_per_req
             )

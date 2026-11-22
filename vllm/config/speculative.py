@@ -2085,6 +2085,18 @@ class SpeculativeConfig:
             return self.tree_decode_width - 1
         return self.num_speculative_tokens
 
+    @property
+    def num_state_slots_per_spec_req(self) -> int:
+        """Per-request extra recurrent/conv state rows a speculative decode
+        step needs in the state caches.
+
+        Chain verification keeps a row per draft position so the next step
+        can slide back to the accepted one (SSM and conv state both track
+        the chain); tree verification commits the accepted path exactly
+        after the walk, so its state holds no extra rows.
+        """
+        return 0 if self.use_tree() else self.num_speculative_tokens
+
     def use_gemma4_mtp(self) -> bool:
         return (
             self.method == "mtp"

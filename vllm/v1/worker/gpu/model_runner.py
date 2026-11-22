@@ -33,7 +33,7 @@ import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.compilation.wrapper import compile_model_with_stock_torch
-from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
@@ -202,25 +202,6 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
-
-
-def _resolve_decode_query_len(
-    speculative_config: SpeculativeConfig | None,
-    num_speculative_steps: int,
-    num_new_sampled_per_step: int,
-) -> int:
-    """Resolve the per-request decode query width for the target forward.
-
-    For tree verification the target verifies the static tree width
-    (``tree_decode_width = 1 + nodes_max``, the uniform decode-graph width,
-    which can exceed the drafter block depth); the reservation ceiling ``1 +
-    max_tree_budget`` (``tree_lookahead``) is a separate buffer quantity and
-    never the query width. Every other speculative method verifies
-    ``num_speculative_steps + num_new_sampled_per_step``.
-    """
-    if speculative_config is not None and speculative_config.use_tree():
-        return speculative_config.tree_decode_width
-    return num_speculative_steps + num_new_sampled_per_step
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -433,11 +414,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _draft_carry_width(self) -> int:
         """Per-request draft-carry width (the drain slots the scheduler reads).
 
-        tree verification carries ``tree_decode_width - 1`` (the tree width, which can
-        exceed the drafter block depth); other speculative methods carry
-        ``num_speculative_steps``.
+        The static tree width under tree verification (which can exceed the
+        drafter block depth); ``num_speculative_steps`` for other methods.
+        Both are ``num_draft_rows_per_req``.
         """
-        if self.speculative_config is not None and self.speculative_config.use_tree():
+        if self.speculative_config is not None:
             return self.speculative_config.num_draft_rows_per_req
         return self.num_speculative_steps
 
@@ -509,11 +490,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
 
-        self.decode_query_len = _resolve_decode_query_len(
-            self.speculative_config,
-            self.num_speculative_steps,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+        self.decode_query_len = self.vllm_config.uniform_decode_query_len
         self._decode_query_lens = self.tree_mgr.init_tree(
             decode_query_len=self.decode_query_len,
             draft_attn_layer_names=getattr(

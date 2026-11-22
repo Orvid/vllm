@@ -575,13 +575,10 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
 
         self._create_decode_plan = _create_decode_plan
         self._verify_q_per_req = 0
-        if spec_config is not None and spec_config.use_tree():
-            # Narrower adaptive widths run on the extend plans.
+        if spec_config is not None:
+            # The verify query width is one anchor plus the per-request draft
+            # rows (the static tree width under tree verification).
             self._verify_q_per_req = 1 + spec_config.num_draft_rows_per_req
-        elif spec_config is not None:
-            self._verify_q_per_req = 1 + int(
-                getattr(spec_config, "num_speculative_tokens", None) or 0
-            )
         if self._verify_q_per_req <= 1:
             self._verify_q_per_req = 0
 

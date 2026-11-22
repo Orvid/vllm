@@ -81,6 +81,7 @@ def _make_runner(**overrides: Any) -> Any:
         load_config=runner.load_config,
         model_config=runner.model_config,
         speculative_config=None,
+        uniform_decode_query_len=1,
     )
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False

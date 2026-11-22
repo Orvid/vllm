@@ -1044,15 +1044,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.indexer_uses_fp4 = dsa_indexer_uses_fp4(self.vllm_config)
 
         next_n = self.num_speculative_tokens + 1
-        self.decode_threshold = next_n
-        self.reorder_batch_threshold = None
         spec_config = self.vllm_config.speculative_config
+        # The decode threshold is one anchor plus the per-request draft rows
+        # (the static tree width under tree verification; equal to next_n for
+        # chain methods), so a tree verify block is always a decode.
+        self.decode_threshold = max(
+            next_n, 1 + spec_config.num_draft_rows_per_req
+        ) if spec_config is not None else next_n
+        self.reorder_batch_threshold = None
         self.tree_max_nodes = 0
         self.tree_scratch_ratios: tuple[int, ...] = ()
         if spec_config is not None and spec_config.use_tree():
             # A tree verify block (anchor + nodes) is a decode: its rows get
             # per-row lengths and candidates (flattened decode path).
-            self.decode_threshold = max(next_n, 1 + spec_config.num_draft_rows_per_req)
             self.tree_max_nodes = spec_config.num_draft_rows_per_req
             self.tree_scratch_ratios = spec_config.tree_scratch_ratios
         self.tree_token_to_req = (

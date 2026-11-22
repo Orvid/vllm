@@ -44,8 +44,8 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         # next step can slide back to the accepted one; tree verification
         # commits the accepted path exactly, so the state holds no extra rows.
         self.num_spec = (
-            self.speculative_config.num_speculative_tokens
-            if self.speculative_config and not self.speculative_config.use_tree()
+            self.speculative_config.num_state_slots_per_spec_req
+            if self.speculative_config
             else 0
         )
 

@@ -290,16 +290,15 @@ class Scheduler(SchedulerInterface):
         speculative_config = vllm_config.speculative_config
         self.use_eagle = False
         self.use_eagle_block_drop = False
-        # For tree verification the scheduler reserves the TREE BUDGET ceiling
-        # per request (a tree may be wider than the drafter block depth); every
-        # other speculative method reserves its own num_speculative_tokens
-        # positions.
-        use_tree = speculative_config is not None and speculative_config.use_tree()
-        if use_tree:
-            assert speculative_config is not None
-            self.num_spec_tokens = speculative_config.num_draft_rows_per_req
-        else:
-            self.num_spec_tokens = vllm_config.num_speculative_tokens
+        # Tree verification reserves the static tree width per request (which
+        # may exceed the drafter block depth); every other speculative method
+        # reserves its own num_speculative_tokens positions. Both are
+        # ``num_draft_rows_per_req``.
+        self.num_spec_tokens = (
+            speculative_config.num_draft_rows_per_req
+            if speculative_config is not None
+            else vllm_config.num_speculative_tokens
+        )
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
         # after a prefix hit by recomputing its trailing tokens. One window

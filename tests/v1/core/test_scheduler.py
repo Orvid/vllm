@@ -7814,8 +7814,10 @@ def test_update_draft_token_ids_in_output_strips_padding():
 
 def test_update_draft_token_ids_in_output_validates_scheduled_drafts():
     """The async/deferred output path trims scheduled drafts to the
-    scheduled spec-token count; the stashed tree keeps its own width until
-    schedule time (which trims it to match)."""
+    scheduled spec-token count and trims the stashed tree to match: the
+    schedule-time trim is gated on ``request.spec_token_ids``, which this
+    path never sets, so a full-width carry would walk the grammar DFS past
+    the scheduled rows."""
     scheduler = create_scheduler(num_speculative_tokens=4)
     request = _decode_ready_request(scheduler)
 
@@ -7834,11 +7836,11 @@ def test_update_draft_token_ids_in_output_validates_scheduled_drafts():
         scheduler_output,
     )
     assert scheduler_output.num_invalid_spec_tokens == {}
-    # The fresh carry stays full-width on the request; the next schedule
-    # trims it to the scheduled count.
+    # The carry was trimmed to the scheduled draft count; the next schedule
+    # re-drafts fresh trees anyway.
     stashed = request.tree_draft
     assert stashed is not None
-    assert stashed.token_ids == [7, 8, 9]
+    assert stashed.token_ids == [7, 8]
 
 
 def test_diffusion_canvas_width_defaults_to_the_served_canvas():

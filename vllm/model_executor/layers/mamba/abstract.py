@@ -87,11 +87,11 @@ class MambaBase(AttentionLayerBase):
             num_speculative_blocks=(
                 0
                 if vllm_config.cache_config.use_replayssm
-                or (
-                    vllm_config.speculative_config is not None
-                    and vllm_config.speculative_config.use_tree()
+                else (
+                    vllm_config.speculative_config.num_state_slots_per_spec_req
+                    if vllm_config.speculative_config is not None
+                    else 0
                 )
-                else vllm_config.num_speculative_tokens
             ),
         )
 
