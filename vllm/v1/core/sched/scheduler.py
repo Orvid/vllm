@@ -74,7 +74,6 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     KVConnectorOutput,
     ModelRunnerOutput,
-    StashedTree,
 )
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -937,17 +936,16 @@ class Scheduler(SchedulerInterface):
                     spec_token_ids = request.spec_token_ids
                     if len(spec_token_ids) > num_scheduled_spec_tokens:
                         spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
-                    scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
-                    if request.tree_draft is not None and len(
-                        request.tree_draft.token_ids
+                    if request.draft_parents is not None and len(
+                        request.draft_parents
                     ) > len(spec_token_ids):
-                        # Budget trimming dropped some drafts; trim the tree so
-                        # its node count matches the scheduled tokens. The
-                        # stashed tree stays on the request for the grammar
-                        # bitmask step.
-                        request.tree_draft = request.tree_draft.truncated(
-                            len(spec_token_ids)
-                        )
+                        # Budget trimming dropped some drafts; the parents
+                        # ride along with the same slice. The carry stays on
+                        # the request for the grammar bitmask step.
+                        request.draft_parents = request.draft_parents[
+                            : len(spec_token_ids)
+                        ]
+                    scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
 
                 # New spec tokens will be set in `update_draft_token_ids` before the
                 # next step when applicable.
@@ -1694,7 +1692,7 @@ class Scheduler(SchedulerInterface):
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
-        request.tree_draft = None
+        request.draft_parents = None
         # Async scheduling: mark all in-flight output as stale. Its tokens are
         # still delivered on return (dropping them would perturb spec-decode
         # acceptance) but must not mutate the reset counters; each step drains
@@ -2114,19 +2112,19 @@ class Scheduler(SchedulerInterface):
         if not structured_output_request_ids:
             return None
 
-        # The scheduled trees live on the requests (trimmed to the
+        # The scheduled parents live on the requests (trimmed to the
         # scheduled draft count at schedule time); the grammar steer reads
         # them per request.
-        tree_drafts: dict[str, StashedTree] = {}
+        spec_parents: dict[str, list[int]] = {}
         for req_id in structured_output_request_ids:
             request = self.requests.get(req_id)
-            if request is not None and request.tree_draft is not None:
-                tree_drafts[req_id] = request.tree_draft
+            if request is not None and request.draft_parents is not None:
+                spec_parents[req_id] = request.draft_parents
         bitmask = self.structured_output_manager.grammar_bitmask(
             self.requests,
             structured_output_request_ids,
             scheduler_output.scheduled_spec_decode_tokens,
-            tree_drafts or None,
+            spec_parents or None,
         )
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_acceptable_drafts = [
@@ -2670,7 +2668,7 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.update_state_after_free(request, input_id)
 
     def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
-        trees = draft_token_ids.spec_tree_draft
+        parents = draft_token_ids.draft_parents
         for i, (req_id, spec_token_ids) in enumerate(
             zip(
                 draft_token_ids.req_ids,
@@ -2686,20 +2684,20 @@ class Scheduler(SchedulerInterface):
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
-                request.tree_draft = None
+                request.draft_parents = None
                 continue
 
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.validate_tokens(
                 request, spec_token_ids
             )
-            request.tree_draft = trees[i] if trees is not None else None
+            request.draft_parents = parents[i] if parents is not None else None
 
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
     ) -> None:
         num_invalid_spec_tokens: dict[str, int] = {}
-        trees = draft_token_ids.spec_tree_draft
+        parents = draft_token_ids.draft_parents
 
         sched_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         for i, (req_id, spec_token_ids) in enumerate(
@@ -2732,14 +2730,14 @@ class Scheduler(SchedulerInterface):
                 num_invalid_spec_tokens[req_id] = num_invalid_tokens
 
             sched_spec_tokens[req_id] = spec_token_ids
-            tree = trees[i] if trees is not None else None
-            if tree is not None:
-                # The deferred path never sets request.spec_token_ids, so the
-                # schedule-time tree trim (which is gated on it) cannot run;
-                # trim to the scheduled count here, or the grammar steer would
-                # walk nodes past the scheduled draft rows.
-                tree = tree.truncated(orig_num_spec_tokens)
-            request.tree_draft = tree
+            req_parents = parents[i] if parents is not None else None
+            if req_parents is not None:
+                # The drafts were trimmed to the scheduled count; the parents
+                # ride along with the same slice (the deferred path never sets
+                # request.spec_token_ids, so no schedule-time trim can run).
+                request.draft_parents = req_parents[:orig_num_spec_tokens]
+            else:
+                request.draft_parents = None
 
         scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 

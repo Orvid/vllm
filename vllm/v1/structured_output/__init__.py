@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.reasoning import ReasoningParser
-    from vllm.v1.outputs import StashedTree
     from vllm.v1.request import Request
 else:
     torch = LazyLoader("torch", globals(), "torch")
@@ -35,28 +34,25 @@ else:
 logger = init_logger(__name__)
 
 
-def _tree_node_chains(tree: "StashedTree | None") -> list[list[int]]:
+def _tree_node_chains(parents: list[int], req_tokens: list[int]) -> list[list[int]]:
     """Per-node accepted-chain token paths (anchor-relative, depth order).
 
     For request ``r``'s tree, ``chains[a]`` is the depth-order token list from
     the anchor to node ``a`` (its ancestors plus itself): exactly the prefix a
     chain decoder would have emitted for a draw at node ``a``'s target row —
     and the grammar state that draw must be masked against. ``chains[a]`` is a
-    single token for a direct anchor child; a treeless request yields ``[]``.
+    single token for a direct anchor child.
 
     Args:
-        tree: the stashed per-request tree (or ``None``).
+        parents: per-node parent arena of the drafted tree (``-1`` = follows
+            the anchor/context).
+        req_tokens: the request's drafted tokens in arena order.
 
     Returns:
-        One list of node-token paths per node, or ``[]`` when ``tree`` is
-        ``None``.
+        One list of node-token paths per node.
 
     """
-    if tree is None:
-        return []
-    token_ids = tree.token_ids
-    parents = tree.parents
-    n = min(len(token_ids), len(parents))
+    n = min(len(parents), len(req_tokens))
     chains: list[list[int]] = []
     for a in range(n):
         path: list[int] = []
@@ -65,7 +61,7 @@ def _tree_node_chains(tree: "StashedTree | None") -> list[list[int]]:
             path.append(p)
             p = parents[p]
         path.reverse()
-        chains.append([token_ids[x] for x in path + [a]])
+        chains.append([req_tokens[x] for x in path + [a]])
     return chains
 
 
@@ -378,14 +374,17 @@ class StructuredOutputManager:
                 return ConstraintBounds(i + 1, i + 1)
         return ConstraintBounds(1, 1)
 
-    def _is_tree(self) -> bool:
-        """Whether drafts are verified as trees.
+    def _is_tree_request(self, request: "Request") -> bool:
+        """Whether this request's scheduled drafts are verified as trees.
 
         Tree drafts are arena-ordered tree tokens, so the linear-chain grammar
-        checks below must not treat them as a sequence.
+        checks must not treat them as a sequence: advancing the grammar
+        through arena order validates siblings as a sequence and can drop
+        valid on-chain tokens past a branch. The tree-aware bitmask enforces
+        the grammar per accepted-chain position (see ``grammar_bitmask``), so
+        the chain check is skipped while the request carries a tree.
         """
-        spec_config = self.vllm_config.speculative_config
-        return spec_config is not None and spec_config.use_tree()
+        return request.draft_parents is not None
 
     def validate_tokens(self, request: "Request", spec_tokens: list[int]) -> list[int]:
         """Return the longest unconstrained or grammar-valid prefix of `spec_tokens`."""
@@ -393,12 +392,7 @@ class StructuredOutputManager:
             return spec_tokens
 
         spec_tokens = strip_speculative_padding(spec_tokens)
-        # tree drafts are arena-ordered tree tokens, not a chain: advancing the
-        # grammar through arena order validates siblings as a sequence and can
-        # drop valid on-chain tokens past a branch. The tree-aware bitmask
-        # enforces the grammar per accepted-chain position, so the chain check
-        # is skipped entirely for tree verification (see `grammar_bitmask`).
-        if self._is_tree():
+        if self._is_tree_request(request):
             return spec_tokens
 
         grammar_start, _ = self._get_constraint_bounds(request, spec_tokens)
@@ -420,7 +414,7 @@ class StructuredOutputManager:
         requests: dict[str, "Request"],
         structured_output_request_ids: list[str],
         scheduled_spec_decode_tokens: dict[str, list[int]],
-        scheduled_spec_tree_draft: "dict[str, StashedTree] | None" = None,
+        scheduled_spec_parents: "dict[str, list[int]] | None" = None,
     ) -> "npt.NDArray[np.int32] | None":
         # Prepare the structured output bitmask for this batch.
         if not structured_output_request_ids:
@@ -497,12 +491,12 @@ class StructuredOutputManager:
                 grammar_start, constraint_start = self._get_constraint_bounds(
                     request, strip_speculative_padding(req_tokens)
                 )
-                tree = (
-                    scheduled_spec_tree_draft.get(req_id)
-                    if scheduled_spec_tree_draft is not None
+                spec_parents = (
+                    scheduled_spec_parents.get(req_id)
+                    if scheduled_spec_parents is not None
                     else None
                 )
-                if tree is not None:
+                if spec_parents is not None:
                     # tree: mask each verify row at the grammar state advanced
                     # through that node's ACCEPTED CHAIN (ancestors plus
                     # itself), computed by one DFS over the tree: advance the
@@ -518,9 +512,9 @@ class StructuredOutputManager:
                     # reasoning end mid-draft (per-node bounds below). The
                     # anchor state is exact, keeping the steering consistent
                     # with the post-verification ``accept_tokens`` gate.
-                    chains = _tree_node_chains(tree)
+                    chains = _tree_node_chains(spec_parents, req_tokens)
                     children: dict[int, list[int]] = {}
-                    for a, p in enumerate(tree.parents[: len(chains)]):
+                    for a, p in enumerate(spec_parents[: len(chains)]):
                         children.setdefault(p, []).append(a)
                     roots = children.pop(-1, [])
                     # Per-node (grammar_start, constraint_start) over the

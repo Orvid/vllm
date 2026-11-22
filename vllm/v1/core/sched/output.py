@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-    from vllm.v1.outputs import StashedTree
     from vllm.v1.request import Request
 else:
     AuxOutputConnectorMetadata = object
@@ -35,7 +34,6 @@ else:
     MultiModalFeatureSpec = object
     PoolingParams = object
     SamplingParams = object
-    StashedTree = object
     Request = object
 
 

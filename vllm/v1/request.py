@@ -28,7 +28,6 @@ from vllm.v1.utils import ConstantList
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
     from vllm.v1.core.kv_cache_utils import BlockHash
-    from vllm.v1.outputs import StashedTree
 
 
 @dataclass
@@ -182,10 +181,10 @@ class Request:
         self.last_sched_seq = 0
 
         self.spec_token_ids: list[int] = []
-        # Stashed tree for those spec tokens; carried worker -> scheduler as
-        # python lists and consumed by the grammar steer / tree trim at
-        # schedule time (it no longer travels in the SchedulerOutput).
-        self.tree_draft: StashedTree | None = None
+        # Parent arena per drafted token (see ``DraftTokenIds.draft_parents``);
+        # carried worker -> scheduler as python lists, consumed by the grammar
+        # steer / tree trim at schedule time. None for non-tree methods.
+        self.draft_parents: list[int] | None = None
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
 

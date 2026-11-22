@@ -135,7 +135,8 @@ def _reference_rows(manager, request, tree: _Tree) -> list[torch.Tensor]:
     grammar = structured_req.grammar
     assert isinstance(grammar, StructuredOutputGrammar)
     nwords = (grammar.vocab_size + 31) // 32
-    chains = _tree_node_chains(_stashed(tree))
+    stashed = _stashed(tree)
+    chains = _tree_node_chains(list(stashed.parents), list(stashed.token_ids))
     rows = []
 
     def fill(apply: bool) -> torch.Tensor:
@@ -216,7 +217,8 @@ def test_tree_node_chains(tokenizer, letters):
     """The accepted-chain helper must reproduce each node's depth-order path
     (ancestors + itself), independent of the arena order of its siblings."""
     tree = _make_tree(letters)
-    chains = _tree_node_chains(_stashed(tree))
+    stashed = _stashed(tree)
+    chains = _tree_node_chains(list(stashed.parents), list(stashed.token_ids))
     assert chains == [
         [letters["a"]],
         [letters["1"]],
@@ -252,7 +254,7 @@ def test_tree_grammar_bitmask_uses_accepted_chain(tokenizer, letters):
         requests={request.request_id: request},
         structured_output_request_ids=[request.request_id],
         scheduled_spec_decode_tokens={request.request_id: list(stashed.token_ids)},
-        scheduled_spec_tree_draft={request.request_id: stashed},
+        scheduled_spec_parents={request.request_id: list(stashed.parents)},
     )
     assert bitmask is not None
     assert bitmask.shape[0] == 5
@@ -309,7 +311,7 @@ def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(tokenizer, letters)
         requests={request.request_id: request},
         structured_output_request_ids=[request.request_id],
         scheduled_spec_decode_tokens={request.request_id: list(stashed.token_ids)},
-        scheduled_spec_tree_draft={request.request_id: stashed},
+        scheduled_spec_parents={request.request_id: list(stashed.parents)},
     )
     assert bitmask is not None
     assert bitmask.shape[0] == 3
@@ -325,10 +327,13 @@ def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(tokenizer, letters)
     )
 
 
-def test_validate_tokens_skips_chain_check_for_df2t(tmp_path, tokenizer, letters):
+def test_validate_tokens_skips_chain_check_for_tree_request(
+    tmp_path, tokenizer, letters
+):
     """df2t drafts are arena-ordered tree tokens, not a chain: validating them
-    as a sequence would drop valid on-chain tokens past a branch. Under df2t
-    the manager must return the full arena list untouched."""
+    as a sequence would drop valid on-chain tokens past a branch. While the
+    request carries a tree (``draft_parents`` set) the manager must return the
+    full arena list untouched; without one the chain check applies."""
     vllm_config = VllmConfig(
         model_config=ModelConfig(model=TOKENIZER),
         device_config=DeviceConfig(device="cpu"),
@@ -336,7 +341,12 @@ def test_validate_tokens_skips_chain_check_for_df2t(tmp_path, tokenizer, letters
         speculative_config=_df2t_speculative_config(tmp_path),
     )
     manager = StructuredOutputManager(vllm_config)
-    assert manager._is_tree()
     request = _init_request(manager, tokenizer, "df2t-validate")
     drafts = [letters["a"], letters["1"], letters["c"]]
+    # Without a tree carry the chain check applies: "c" past the sibling
+    # digit is not chain-valid and is dropped.
+    assert manager.validate_tokens(request, drafts) == [letters["a"], letters["1"]]
+    # With a tree the arena-ordered list is returned untouched (the bitmask
+    # enforces the grammar per accepted chain instead).
+    request.draft_parents = [-1, 0, -1]
     assert manager.validate_tokens(request, drafts) == drafts

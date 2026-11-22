@@ -106,10 +106,7 @@ def test_tree_draft_carry_through_handler():
     res = h.get_draft_tokens()
     assert res is not None
     assert res.req_ids == ["0"]
-    assert res.spec_tree_draft is not None
-    (stashed,) = res.spec_tree_draft
-    back = tree_draft_from_lists(stashed, device="cuda")
-    _assert_tree_equal(back, tree)
+    assert res.draft_parents == [tree.parents.tolist()]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -122,14 +119,13 @@ def test_no_tree_path_returns_placeholders_unchanged():
     assert res is not None
     assert res.req_ids == ["0", "1"]
     assert res.draft_token_ids == [[-1, -1, -1], [-1, -1, -1]]
-    assert res.spec_tree_draft is None
+    assert res.draft_parents is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_tree_draft_carry_through_handler_batched():
-    """The packed tree carry (worker -> scheduler) must produce the
-    exact same ``StashedTree`` host lists as per-request ``to_lists``, and the
-    batched ``from_lists_batched`` rebuild must recover identical tensors."""
+    """The packed tree carry (worker -> scheduler) must produce exactly the
+    drafted trees' parent lists per request, in batch order."""
     h = DraftTokensHandler()
     trees = [_tree_on("cuda"), _tree_on("cuda")]
     arrays = _packed(trees)
@@ -141,18 +137,16 @@ def test_tree_draft_carry_through_handler_batched():
     res = h.get_draft_tokens()
     assert res is not None
     assert res.req_ids == ["0", "1"]
-    assert res.spec_tree_draft is not None
-    expected = [tree_draft_to_lists(t) for t in trees]
-    for got, exp in zip(res.spec_tree_draft, expected):
-        assert got.token_ids == exp.token_ids
-        assert got.parents == exp.parents
+    assert res.draft_parents is not None
+    for got, tree in zip(res.draft_parents, trees):
+        assert got == tree.parents.tolist()
 
     # The stash is consumed by the take: a second take returns no trees.
     res2 = h.get_draft_tokens()
-    assert res2 is not None and res2.spec_tree_draft is None
+    assert res2 is not None and res2.draft_parents is None
 
     # Rebuilt trees, variable widths + a treeless request in the middle.
-    stashed = res.spec_tree_draft
+    stashed = [tree_draft_to_lists(t) for t in trees]
     stashed[1] = None
     back = tree_draft_from_lists_batched(stashed, device="cuda")
     assert back[1] is None
@@ -179,12 +173,12 @@ def test_tree_draft_stash_overwrite_before_take_raises():
     # The first stash is still intact; consuming it succeeds normally.
     res = h.get_draft_tokens()
     assert res is not None
-    assert res.spec_tree_draft[0].token_ids == [7]  # type: ignore[index]
+    assert res.draft_parents is not None and res.draft_parents[0] == [-1]
     # And the normal set -> take -> set -> take cycle stays legal.
     h.set_draft_tokens(batch, nt, tree_packed=_arrays(11))
     res = h.get_draft_tokens()
     assert res is not None
-    assert res.spec_tree_draft[0].token_ids == [11]  # type: ignore[index]
+    assert res.draft_parents is not None and res.draft_parents[0] == [-1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -207,12 +201,12 @@ def test_tree_draft_restash_before_take_always_raises():
     # The first stash is still intact; consuming it succeeds normally.
     res = h.get_draft_tokens()
     assert res is not None
-    assert res.spec_tree_draft[0].token_ids == [1]  # type: ignore[index]
+    assert res.draft_parents is not None and res.draft_parents[0] == [-1]
     # And the normal set -> take -> set -> take cycle stays legal.
     h.set_draft_tokens(batch, nt, tree_packed=_arrays(3))
     res = h.get_draft_tokens()
     assert res is not None
-    assert res.spec_tree_draft[0].token_ids == [3]  # type: ignore[index]
+    assert res.draft_parents is not None and res.draft_parents[0] == [-1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

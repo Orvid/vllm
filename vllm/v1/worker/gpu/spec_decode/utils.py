@@ -7,7 +7,7 @@ import torch
 from vllm.config import LoadConfig, replace
 from vllm.distributed import get_pp_group
 from vllm.logger import init_logger
-from vllm.v1.outputs import DraftTokenIds, StashedTree
+from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
@@ -59,8 +59,8 @@ class DraftTokensHandler:
         # Batched worker->scheduler tree carry. ``self._tree_packed_np`` holds
         # one step's whole tree batch (packed ``[R, 4 * W + 1]`` int64 rows:
         # tokens | depths | parents | words | num_nodes) staged by one async
-        # host copy on ``self.copy_stream``; the per-request ``StashedTree``
-        # lists are materialized from it in ``get_draft_tokens`` after
+        # host copy on ``self.copy_stream``; the per-request parent lists are
+        # materialized from it in ``get_draft_tokens`` after
         # ``self.copy_event``. The pinned buffer grows to the largest batch.
         self._tree_packed_np: np.ndarray | None = None
         self._tree_arr_w: int = 0
@@ -151,11 +151,12 @@ class DraftTokensHandler:
         self._tree_arr_w = (cols - 1) // 4
         self._tree_pending = True
 
-    def _materialize_trees(self) -> list[StashedTree | None] | None:
-        """Host-list the stashed tree batch, completing the async D2H.
+    def _materialize_parents(self) -> list[list[int]] | None:
+        """Host-list the stashed tree batch's parent lists, completing the
+        async D2H.
 
-        Consumes (clears) the pending stash so a second take for the same step
-        returns nothing and a later step cannot collide with it.
+        Consumes (clears) the pending stash so a second take for the same
+        step returns nothing and a later step cannot collide with it.
         """
         if not self._tree_pending:
             return None
@@ -164,11 +165,11 @@ class DraftTokensHandler:
         assert packed is not None, "a pending tree stash must have staged rows"
         W = self._tree_arr_w
         # The copy kept tokens | depths | parents (3W columns), so the
-        # parents still sit at [2W, 3W).
+        # parents still sit at [2W, 3W). Only the parents cross the hop: the
+        # drafted tokens already ride in ``draft_tokens_np``, and the depths
+        # are re-derived from the parents by the grammar steer.
         rows = packed.tolist()
-        out: list[StashedTree | None] = [
-            StashedTree(token_ids=row[:W], parents=row[2 * W : 3 * W]) for row in rows
-        ]
+        out = [row[2 * W : 3 * W] for row in rows]
         self._tree_pending = False
         self._tree_packed_np = None
         self._tree_arr_w = 0
@@ -184,7 +185,7 @@ class DraftTokensHandler:
         return DraftTokenIds(
             self.req_ids,
             draft_token_ids,
-            spec_tree_draft=self._materialize_trees(),
+            draft_parents=self._materialize_parents(),
         )
 
 

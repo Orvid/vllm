@@ -388,9 +388,13 @@ class DraftTokenIds:
     req_ids: list[str]
     # num_reqs x num_draft_tokens
     draft_token_ids: list[list[int]]
-    # Per-request stashed tree, parallel to req_ids; None per request
-    # without one, and the whole field is None for non-tree methods.
-    spec_tree_draft: list[StashedTree | None] | None = None
+    # Per-request parent arena per drafted token, parallel to req_ids and
+    # draft_token_ids: ``parents[i][j]`` is the arena of the token ``j``'s
+    # parent (-1 = follows the anchor/context). A chain's parents are
+    # implicit (``j - 1``), so the field is None for non-tree methods and a
+    # request without a tree is ``[]``. Truncating the drafts truncates the
+    # parents with the same slice.
+    draft_parents: list[list[int]] | None = None
 
 
 def make_empty_encoder_model_runner_output(

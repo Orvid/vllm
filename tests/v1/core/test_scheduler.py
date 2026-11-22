@@ -11,10 +11,6 @@ import pytest
 import torch
 
 import vllm.envs as envs
-from tests.v1.worker.gpu.spec_decode.tree.helpers import (
-    tree_draft_from_lists,
-    tree_draft_to_lists,
-)
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -2387,8 +2383,8 @@ def _make_draft_tree() -> TreeDraft:
 
 
 def test_scheduler_carries_tree_draft_to_scheduled_output():
-    """A tree stashed via ``update_draft_token_ids`` lands on the request for
-    the scheduled step and re-materializes to the original ``TreeDraft``."""
+    """Parents stashed via ``update_draft_token_ids`` land on the request for
+    the scheduled step alongside the drafted tokens."""
     scheduler = create_scheduler(num_speculative_tokens=3)
     [req] = create_requests(num_requests=1, num_tokens=1)
     scheduler.add_request(req)
@@ -2405,23 +2401,20 @@ def test_scheduler_carries_tree_draft_to_scheduled_output():
         ),
     )
 
-    tree = _make_draft_tree()
+    parents = [-1, 0, 1]
     scheduler.update_draft_token_ids(
-        DraftTokenIds([rid], [[7, 8, 9]], spec_tree_draft=[tree_draft_to_lists(tree)])
+        DraftTokenIds([rid], [[7, 8, 9]], draft_parents=[parents])
     )
     output = scheduler.schedule()
     assert output.scheduled_spec_decode_tokens[rid] == [7, 8, 9]
-    stashed = req.tree_draft
-    assert stashed is not None
-    back = tree_draft_from_lists(stashed, device="cpu")
-    assert torch.equal(back.token_ids, tree.token_ids)
-    assert torch.equal(back.parents, tree.parents)
+    assert req.draft_parents == parents
 
 
 def test_scheduler_trims_tree_to_scheduled_spec_token_count():
     """Budget-boundary scheduling trims draft tokens to
-    ``num_scheduled_spec_tokens``; the stashed tree must be trimmed to the same
-    count so the tree and scheduled tokens agree at the Task-6 consume point."""
+    ``num_scheduled_spec_tokens``; the parents must be trimmed to the same
+    count so the tree and scheduled tokens agree at the Task-6 consume
+    point."""
     scheduler = create_scheduler(
         num_speculative_tokens=3,
         max_num_seqs=2,
@@ -2443,19 +2436,16 @@ def test_scheduler_trims_tree_to_scheduled_spec_token_count():
         ),
     )
 
-    tree = _make_draft_tree()
+    parents = [-1, 0, 1]
     scheduler.update_draft_token_ids(
-        DraftTokenIds([rid], [[7, 8, 9]], spec_tree_draft=[tree_draft_to_lists(tree)])
+        DraftTokenIds([rid], [[7, 8, 9]], draft_parents=[parents])
     )
     output = scheduler.schedule()
     scheduled = output.scheduled_spec_decode_tokens[rid]
-    assert len(scheduled) < len(tree.token_ids), "budget should have trimmed"
-    stashed = req.tree_draft
-    assert stashed is not None
-    assert len(stashed.token_ids) == len(scheduled)
-    back = tree_draft_from_lists(stashed, device="cpu")
-    assert torch.equal(back.token_ids, tree.token_ids[: len(scheduled)])
-    assert torch.equal(back.arena, tree.arena[: len(scheduled)])
+    assert len(scheduled) < len(parents), "budget should have trimmed"
+    assert req.draft_parents is not None
+    assert len(req.draft_parents) == len(scheduled)
+    assert req.draft_parents == parents[: len(scheduled)]
 
 
 def test_per_request_spec_decode_detailed_records_per_step():
@@ -7831,16 +7821,14 @@ def test_update_draft_token_ids_in_output_validates_scheduled_drafts():
         DraftTokenIds(
             [request.request_id],
             [[7, 8, 9]],
-            spec_tree_draft=[tree_draft_to_lists(tree)],
+            draft_parents=[tree.parents.tolist()],
         ),
         scheduler_output,
     )
     assert scheduler_output.num_invalid_spec_tokens == {}
     # The carry was trimmed to the scheduled draft count; the next schedule
     # re-drafts fresh trees anyway.
-    stashed = request.tree_draft
-    assert stashed is not None
-    assert stashed.token_ids == [7, 8]
+    assert request.draft_parents == tree.parents.tolist()[:2]
 
 
 def test_diffusion_canvas_width_defaults_to_the_served_canvas():
