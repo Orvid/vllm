@@ -27,6 +27,7 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 from vllm.v1.kv_cache_interface import MambaSpec
 
 # FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
@@ -129,6 +130,10 @@ class GDNAttentionMetadata:
     nums_dict: dict | None = None
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
+
+    # Tree verification: the verify batch's per-row tree structure, copied
+    # from the common metadata (the same persistent context every step).
+    tree_verify: "TreeVerifyContext | None" = None
 
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
@@ -712,6 +717,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             nums_dict=nums_dict,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
+            tree_verify=common_attn_metadata.tree_verify,
         )
         return attn_metadata
 

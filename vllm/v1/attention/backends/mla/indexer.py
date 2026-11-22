@@ -43,6 +43,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 from vllm.v1.attention.ops.tree_indexed import (
     apply_tree_compressed_slots,
     apply_tree_row_seq_lens,
@@ -755,7 +756,7 @@ class DeepseekV32IndexerMetadata:
     # Speculative tree verification (decode rows): the batch's
     # TreeVerifyContext, and what locating a tree row's in-tree compressed
     # entries (its path's scratch entries) takes.
-    tree_verify: Any = None
+    tree_verify: "TreeVerifyContext | None" = None
     tree_max_nodes: int = 0
     # Compression ratio of the entries kept in tree scratch (0 = none).
     tree_scratch_ratio: int = 0

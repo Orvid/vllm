@@ -39,6 +39,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import current_stream
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 from vllm.v1.hisparse.binding import release_hisparse_profiling_cache
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -630,7 +631,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
-        tree_verify: Any = None,
+        tree_verify: "TreeVerifyContext | None" = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass.
 
@@ -791,11 +792,10 @@ class ModelCudaGraphManager(CudaGraphManager):
                     slot_mapping=slot_mappings,
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
-                    tree_verify=capture_tree,
                 ):
                     if cg_mode == CUDAGraphMode.PIECEWISE:
-                        # PIECEWISE graph (compiled PW or breakable, chosen inside
-                        # run_pw_graph).
+                        # PIECEWISE graph (compiled PW or breakable, chosen
+                        # inside run_pw_graph).
                         model_output = self.run_pw_graph(model, model_inputs)
                     else:
                         model_output = model(**model_inputs)
@@ -859,7 +859,7 @@ def prepare_inputs_to_capture(
     full_cudagraph: bool,
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
-    tree_verify: Any = None,
+    tree_verify: "TreeVerifyContext | None" = None,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,

@@ -2232,9 +2232,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
-                # Published for every forward under tree verification: a
-                # batch's draft rows are always tree rows, even in dummy runs.
-                tree_verify=self.tree_mgr.tree_ctx,
             ):
                 self.kv_connector.pre_forward(scheduler_output, input_batch)
                 if ubatch_state is not None:

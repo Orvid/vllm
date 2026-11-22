@@ -29,7 +29,6 @@ from vllm.distributed import (
 from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
-    is_forward_context_available,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
@@ -1747,8 +1746,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # Tree verification: the verify requests' rows continue their parent
         # rows from the untouched committed state; the accepted path is
-        # committed after the walk (tree_commit).
-        tree = get_forward_context().tree_verify
+        # committed after the walk (tree_commit). The context rides on the
+        # builder's metadata (the forward context no longer carries it).
+        tree = attn_metadata.tree_verify
         core_attn_out_tree = None
         if tree is not None and spec_sequence_masks is not None:
             assert spec_state_indices_tensor is not None
@@ -2284,10 +2284,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         state_indices = attn_metadata.spec_state_indices_tensor
         return (
             attn_metadata.spec_sequence_masks is not None
-            and not (
-                is_forward_context_available()
-                and get_forward_context().tree_verify is not None
-            )
+            and attn_metadata.tree_verify is None
             and attn_metadata.num_decodes == 0
             and attn_metadata.num_spec_decodes > 0
             and self.kv_cache[1].dtype in FUSED_GDN_STATE_DTYPES

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -12,6 +12,7 @@ from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.ops.tree_context import TreeVerifyContext
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
@@ -133,7 +134,7 @@ class InputBatch:
     tree_batch: "TreeBatch | None" = None
     # The batch's per-row tree structure (a ``TreeVerifyContext``, filled for
     # this step) when it verifies trees, for tree-aware attention builders.
-    tree_verify: Any = None
+    tree_verify: "TreeVerifyContext | None" = None
 
     # [num_reqs] prefilling rows that schedule one new prompt token (excluding
     # drafts) over existing context and so compute exactly like decodes.

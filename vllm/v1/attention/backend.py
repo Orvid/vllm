@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.ops.tree_context import TreeVerifyContext
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
@@ -458,7 +459,7 @@ class CommonAttentionMetadata:
     where bidirectional attention should apply. None for text-only
     batches or non-PrefixLM models. A request's ranges must not overlap."""
 
-    tree_verify: Any = None
+    tree_verify: "TreeVerifyContext | None" = None
     """The batch's tree-verify structure (a ``TreeVerifyContext``: per-row
     parent, depth, anchor and path rows) when it verifies speculative trees,
     else None. Builders that declare ``supports_tree_verify`` build
