@@ -66,7 +66,6 @@ def _fake_tree_batch(trees, device):
         num_nodes=num_nodes,
         widths=num_nodes,
         widths_np=widths,
-        drafts=list(trees),
     )
 
 

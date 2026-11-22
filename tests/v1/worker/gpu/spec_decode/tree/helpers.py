@@ -251,7 +251,6 @@ def tree_batch_from_stashed(
     fields[2] = -2
     nn = flat[5 * R * W : 5 * R * W + R]
     flat[5 * R * W + R :] = widths
-    has_nn = np.zeros(R, dtype=bool)
     for r, s in enumerate(stashed):
         if s is None:
             continue
@@ -267,23 +266,6 @@ def tree_batch_from_stashed(
     flat_t = async_tensor_h2d(flat, device=device)
     fields_t = flat_t[: 5 * R * W].view(5, R, W)
     nn_t = flat_t[5 * R * W : 5 * R * W + R]
-    nn32 = nn_t.to(torch.int32)
-    drafts: list[TreeDraft | None] = []
-    for r in range(R):
-        n = int(widths[r])
-        if n == 0:
-            drafts.append(None)
-            continue
-        drafts.append(
-            TreeDraft(
-                token_ids=fields_t[0, r, :n],
-                depths=fields_t[1, r, :n],
-                parents=fields_t[2, r, :n],
-                arena=fields_t[3, r, :n],
-                words=fields_t[4, r, :n],
-                num_nodes=nn32[r : r + 1] if has_nn[r] else None,
-            )
-        )
     return TreeBatch(
         token_ids=fields_t[0],
         depths=fields_t[1],
@@ -293,7 +275,6 @@ def tree_batch_from_stashed(
         num_nodes=nn_t,
         widths=flat_t[5 * R * W + R :],
         widths_np=widths,
-        drafts=drafts,
     )
 
 
@@ -307,7 +288,25 @@ def tree_draft_from_lists_batched(
     Requests without a tree stay ``None``.
     """
     batch = tree_batch_from_stashed(stashed, device)
-    return batch.drafts if batch is not None else [None] * len(stashed)
+    if batch is None:
+        return [None] * len(stashed)
+    views: list[TreeDraft | None] = []
+    for r, n in enumerate(batch.widths_np):
+        n = int(n)
+        if n == 0:
+            views.append(None)
+            continue
+        views.append(
+            TreeDraft(
+                token_ids=batch.token_ids[r, :n],
+                depths=batch.depths[r, :n],
+                parents=batch.parents[r, :n],
+                arena=batch.arena[r, :n],
+                words=batch.words[r, :n],
+                num_nodes=batch.num_nodes[r : r + 1],
+            )
+        )
+    return views
 
 
 def pack_ancestor_words(

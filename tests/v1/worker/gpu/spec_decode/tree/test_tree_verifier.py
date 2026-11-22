@@ -232,21 +232,6 @@ def _fake_tree_batch(entries, device):
     arena = torch.arange(W, device=device).expand(n, W)
     words = torch.zeros(n, W, dtype=torch.long, device=device)
     num_nodes = torch.from_numpy(widths).to(device)
-    from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
-
-    drafts = [
-        None
-        if e is None
-        else TreeDraft(
-            token_ids=tok[r, : widths[r]],
-            depths=dep[r, : widths[r]],
-            parents=par[r, : widths[r]],
-            arena=arena[r, : widths[r]],
-            words=words[r, : widths[r]],
-            num_nodes=num_nodes[r : r + 1],
-        )
-        for r, e in enumerate(entries)
-    ]
     return TreeBatch(
         token_ids=tok,
         depths=dep,
@@ -256,7 +241,6 @@ def _fake_tree_batch(entries, device):
         num_nodes=num_nodes,
         widths=num_nodes,
         widths_np=widths,
-        drafts=drafts,
     )
 
 

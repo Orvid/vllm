@@ -121,6 +121,8 @@ class DraftTokensHandler:
 
         One pinned D2H on the side stream carries every request's tree; the
         event sync happens on the scheduler side inside ``get_draft_tokens``.
+        The copy stops at the parents column: the scheduler reads only tokens
+        and parents (the grammar steer), not depths/words/num_nodes.
 
         Args:
             packed: ``[num_reqs, 4 * W + 1]`` int64 rows in batch order
@@ -133,15 +135,16 @@ class DraftTokensHandler:
                 f"tree rows ({R}) do not match req_ids ({len(self.req_ids)}); "
                 "batched trees must be parallel to the batch requests."
             )
+        keep = 3 * ((cols - 1) // 4)
         pinned = self._tree_pinned
-        if pinned is None or pinned.shape[0] < R or pinned.shape[1] != cols:
+        if pinned is None or pinned.shape[0] < R or pinned.shape[1] != keep:
             self._tree_pinned = pinned = torch.empty(
-                (R, cols), dtype=torch.int64, device="cpu", pin_memory=True
+                (R, keep), dtype=torch.int64, device="cpu", pin_memory=True
             )
         current_stream = torch.cuda.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
         with torch.cuda.stream(self.copy_stream):
-            pinned[:R].copy_(packed, non_blocking=True)
+            pinned[:R].copy_(packed[:, :keep], non_blocking=True)
             packed.record_stream(self.copy_stream)
             self.copy_event.record()
         self._tree_packed_np = pinned[:R].numpy()
@@ -160,6 +163,8 @@ class DraftTokensHandler:
         packed = self._tree_packed_np
         assert packed is not None, "a pending tree stash must have staged rows"
         W = self._tree_arr_w
+        # The copy kept tokens | depths | parents (3W columns), so the
+        # parents still sit at [2W, 3W).
         rows = packed.tolist()
         out: list[StashedTree | None] = [
             StashedTree(token_ids=row[:W], parents=row[2 * W : 3 * W]) for row in rows

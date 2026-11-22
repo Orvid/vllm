@@ -43,8 +43,6 @@ class TreeBatch:
     # [R] int64 scheduled tree width (0 = no tree), and its host mirror.
     widths: torch.Tensor
     widths_np: np.ndarray
-    # Per-request views (``None`` = no tree), for the non-batched consumers.
-    drafts: "list[TreeDraft | None]"
 
     @property
     def uniform_width(self) -> int | None:
@@ -84,21 +82,6 @@ class TreeBatch:
         parents = rows[:, 2 * B : 2 * B + W]
         words = rows[:, 3 * B : 3 * B + W]
         arena = torch.arange(W, device=store.device).expand(rows.shape[0], W)
-        drafts: list[TreeDraft | None] = []
-        for r, n in enumerate(widths.tolist()):
-            if n == 0:
-                drafts.append(None)
-                continue
-            drafts.append(
-                TreeDraft(
-                    token_ids=token_ids[r, :n],
-                    depths=depths[r, :n],
-                    parents=parents[r, :n],
-                    arena=arena[r, :n],
-                    words=words[r, :n],
-                    num_nodes=num_nodes[r : r + 1],
-                )
-            )
         return cls(
             token_ids=token_ids,
             depths=depths,
@@ -108,5 +91,4 @@ class TreeBatch:
             num_nodes=num_nodes,
             widths=widths_t,
             widths_np=widths,
-            drafts=drafts,
         )

@@ -663,3 +663,97 @@ def test_indexer_prefill_budget_matches_compressed_workspace(compress_ratio):
     assert len(chunks) > 1
     for req_slice, _ in chunks:
         assert int(compressed_seq_lens[req_slice].sum()) <= workspace_rows
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_indexer_tree_entry_block_table_is_per_request(monkeypatch):
+    """Tree requests always score their in-tree entries against the block
+    table indexed by *request* (``token_to_req``), so ``entry_block_table``
+    must stay the per-request table. The varlen decode branch rebinds
+    ``block_table`` to the per-token expanded buffer; N1 regressed if that
+    rebound leaked into ``entry_block_table`` and later requests scored
+    their entries against the wrong request's blocks.
+    """
+    from vllm.v1.attention.ops.tree_context import TreeVerifyContext
+
+    device = torch.device("cuda")
+    # The varlen decode path is the only one that rebinds block_table; it is
+    # normally gated on SM100 + deep_gemm, so force it on for this machine.
+    monkeypatch.setattr(
+        indexer_module, "_supports_varlen_paged_mqa_logits", lambda: True
+    )
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=1,
+    )
+    vllm_config = create_vllm_config(max_model_len=1024)
+    vllm_config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=3,
+        use_tree=lambda: True,
+        num_draft_rows_per_req=4,
+        tree_scratch_ratios=(),
+        enable_adaptive_verification=False,
+    )
+    max_num_blocks = kv_cache_spec.max_num_blocks_per_req(vllm_config, 1024)
+    block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=["dummy"],
+        vllm_config=vllm_config,
+        device=device,
+        block_table_width=block_table_width,
+    )
+    assert builder.supports_varlen
+
+    # Two tree requests, five verify rows each (anchor + four nodes).
+    R = 2
+    num_rows = 5
+    query_start_loc = torch.tensor(
+        [0, num_rows, 2 * num_rows], dtype=torch.int32, device=device
+    )
+    seq_lens = torch.tensor([65, 125], dtype=torch.int32, device=device)
+    block_table_tensor = torch.arange(
+        R * block_table_width, dtype=torch.int32, device=device
+    ).view(R, block_table_width)
+    slot_mapping = torch.arange(2 * num_rows, dtype=torch.int64, device=device)
+    # Per-token linear positions: request 0's verify rows at 60..64,
+    # request 1's at 120..124.
+    positions = torch.tensor(
+        [60 + i for i in range(num_rows)] + [120 + i for i in range(num_rows)],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    ctx = TreeVerifyContext(2 * num_rows, R, max_depth=4, device=device)
+    parents = torch.full((R, 4), -1, dtype=torch.int64, device=device)
+    ctx.fill(
+        query_start_loc,
+        R,
+        parents,
+        torch.full((R,), 4, dtype=torch.int64, device=device),
+    )
+
+    common = CommonAttentionMetadata(
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc.cpu(),
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens.cpu(),
+        num_reqs=R,
+        num_actual_tokens=2 * num_rows,
+        max_query_len=num_rows,
+        max_seq_len=125,
+        block_table_tensor=block_table_tensor,
+        slot_mapping=slot_mapping,
+        positions=positions,
+        causal=True,
+        tree_verify=ctx,
+    )
+    md = builder.build(common_prefix_len=0, common_attn_metadata=common)
+
+    # One row per *request* (the tree kernel indexes by request), and equal
+    # to the per-request table the common metadata carried.
+    assert md.entry_block_table is block_table_tensor
+    assert md.entry_block_table.shape[0] == R

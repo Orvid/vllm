@@ -135,14 +135,18 @@ def tree_logprobs(
     num_reqs = len(cu_np) - 1
     device = processed.device
     ns = num_sampled[:num_reqs]
+    # One host read: the emitted-count mirror drives both the zero-length
+    # short-circuit and the per-request output offsets (this path is host
+    # bound by the logprobs outputs it produces anyway).
+    ns_np = ns.cpu().numpy()
+    total = int(ns_np.sum())
+    if total == 0:
+        return None
     # One batched device gather instead of per-request/per-token host reads:
     # emitted depth ``d`` of request ``r`` draws from the row of its accepted
     # node's target row (``cu[r] + arena + 1``, or the anchor row 0).
     depth = torch.arange(sampled.shape[1], device=device).expand(num_reqs, -1)
     active = depth < ns[:, None]
-    total = int(ns.sum())
-    if total == 0:
-        return None
     row_offset = torch.where(
         accepted_arenas[:num_reqs] >= 0, accepted_arenas[:num_reqs] + 1, 0
     )
@@ -152,7 +156,6 @@ def tree_logprobs(
     )
     draw_dist = processed[row_idx[active]]
     flat_tokens_t = sampled[active]
-    ns_np = ns.cpu().numpy()
     cu = [0]
     for r in range(num_reqs):
         cu.append(cu[-1] + int(ns_np[r]))
