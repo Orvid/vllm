@@ -2448,6 +2448,55 @@ def test_scheduler_trims_tree_to_scheduled_spec_token_count():
     assert req.draft_parents == parents[: len(scheduled)]
 
 
+def test_scheduler_sets_draft_parents_before_validation():
+    """The tree carry must be current when drafts are validated: the
+    linear-chain check is skipped only while ``request.draft_parents`` is
+    set, and a request's first draft (after prefill, a prefill chunk, or a
+    preemption) starts with None."""
+    scheduler = create_scheduler(num_speculative_tokens=3)
+    [req] = create_requests(num_requests=1, num_tokens=1)
+    scheduler.add_request(req)
+    rid = req.request_id
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[rid],
+            req_id_to_index={rid: 0},
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert req.draft_parents is None
+
+    seen: list[list[int] | None] = []
+    validate = scheduler.structured_output_manager.validate_tokens
+
+    def recording_validate(request, tokens):
+        seen.append(request.draft_parents)
+        return validate(request, tokens)
+
+    scheduler.structured_output_manager.validate_tokens = recording_validate
+    parents = [-1, 0, 1]
+
+    scheduler.update_draft_token_ids(
+        DraftTokenIds([rid], [[7, 8, 9]], draft_parents=[parents])
+    )
+    assert seen == [parents]
+
+    seen.clear()
+    scheduler_output = SimpleNamespace(
+        scheduled_spec_decode_tokens={rid: [0, 0, 0]},
+        num_invalid_spec_tokens=None,
+    )
+    scheduler.update_draft_token_ids_in_output(
+        DraftTokenIds([rid], [[7, 8, 9]], draft_parents=[parents]),
+        scheduler_output,
+    )
+    assert seen == [parents]
+
+
 def test_per_request_spec_decode_detailed_records_per_step():
     scheduler = create_scheduler(
         num_speculative_tokens=3,

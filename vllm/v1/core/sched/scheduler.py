@@ -2687,11 +2687,15 @@ class Scheduler(SchedulerInterface):
                 request.draft_parents = None
                 continue
 
+            # The carry must be current before validation: ``validate_tokens``
+            # skips the linear-chain check while the request has tree parents,
+            # and the previous step's value is None on a request's first
+            # draft (after prefill/chunk/preemption).
+            request.draft_parents = parents[i] if parents is not None else None
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.validate_tokens(
                 request, spec_token_ids
             )
-            request.draft_parents = parents[i] if parents is not None else None
 
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
@@ -2719,6 +2723,15 @@ class Scheduler(SchedulerInterface):
             # Trim drafts to scheduled number of spec tokens
             # (needed for chunked prefill case for example).
             del spec_token_ids[orig_num_spec_tokens:]
+            # The carry must be current before validation: ``validate_tokens``
+            # skips the linear-chain check while the request has tree parents.
+            # The drafts were trimmed to the scheduled count, so the parents
+            # ride along with the same slice (the deferred path never sets
+            # request.spec_token_ids, so no schedule-time trim can run).
+            req_parents = parents[i] if parents is not None else None
+            request.draft_parents = (
+                req_parents[:orig_num_spec_tokens] if req_parents is not None else None
+            )
             # Filter out spec tokens which do not adhere to the grammar.
             spec_token_ids = self.structured_output_manager.validate_tokens(
                 request, spec_token_ids
@@ -2730,14 +2743,6 @@ class Scheduler(SchedulerInterface):
                 num_invalid_spec_tokens[req_id] = num_invalid_tokens
 
             sched_spec_tokens[req_id] = spec_token_ids
-            req_parents = parents[i] if parents is not None else None
-            if req_parents is not None:
-                # The drafts were trimmed to the scheduled count; the parents
-                # ride along with the same slice (the deferred path never sets
-                # request.spec_token_ids, so no schedule-time trim can run).
-                request.draft_parents = req_parents[:orig_num_spec_tokens]
-            else:
-                request.draft_parents = None
 
         scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 

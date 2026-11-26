@@ -83,14 +83,16 @@ class MambaBase(AttentionLayerBase):
             mamba_cache_mode=vllm_config.cache_config.mamba_cache_mode,
             # ReplaySSM verifies the whole window off one checkpoint, and tree
             # verification commits the accepted path after the walk, so neither
-            # writes the baseline's per-draft-token state slots.
+            # writes the baseline's per-draft-token state slots. Without a
+            # speculative config the fallback is ``num_speculative_tokens``
+            # (the diffusion canvas length), as upstream.
             num_speculative_blocks=(
                 0
                 if vllm_config.cache_config.use_replayssm
                 else (
                     vllm_config.speculative_config.num_state_slots_per_spec_req
                     if vllm_config.speculative_config is not None
-                    else 0
+                    else vllm_config.num_speculative_tokens
                 )
             ),
         )

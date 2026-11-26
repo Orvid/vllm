@@ -177,16 +177,16 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # per verify request. Chain verification keeps one slot per draft
         # position; tree verification reads one committed slot and writes it
         # only when the accepted path is committed after the walk.
-        self.num_state_slots = 1
-        if self.speculative_config:
-            assert self.speculative_config.num_speculative_tokens is not None
-            if self.speculative_config.use_tree():
-                self.num_spec: int = self.speculative_config.tree_decode_width - 1
-            else:
-                self.num_spec = self.speculative_config.num_speculative_tokens
-                self.num_state_slots = self.num_spec + 1
-        else:
-            self.num_spec = 0
+        self.num_spec = (
+            self.speculative_config.num_draft_rows_per_req
+            if self.speculative_config
+            else 0
+        )
+        self.num_state_slots = 1 + (
+            self.speculative_config.num_state_slots_per_spec_req
+            if self.speculative_config
+            else 0
+        )
         self.use_spec_decode: bool = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 

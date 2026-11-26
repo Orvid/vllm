@@ -742,13 +742,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # Size the tree split's merge buffer past every captured decode
             # shape: an eager mixed step (a prefill chunk plus tree requests)
             # can exceed the capture sizes, and workspace growth is forbidden
-            # once capture_model locks it.
+            # once capture_model locks it. Reserve with the V head size: the
+            # merge buffer's last dim is the output's head_size_v, which can
+            # exceed the Q/K head dim.
             current_workspace_manager().get_simultaneous(
                 (
                     (
                         vllm_config.scheduler_config.max_num_batched_tokens,
                         self.num_heads_q,
-                        self.headdim,
+                        max(self.headdim, head_size_v or self.headdim),
                     ),
                     vllm_config.model_config.dtype,
                 ),

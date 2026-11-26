@@ -172,7 +172,11 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
             use_kda_recoverssm=True,
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        speculative_config=SimpleNamespace(num_speculative_tokens=2),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=2,
+            num_draft_rows_per_req=2,
+            num_state_slots_per_spec_req=2,
+        ),
     )
     kv_cache_spec = MambaSpec(
         block_size=BLOCK_SIZE,
@@ -209,6 +213,8 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=2,
+            num_draft_rows_per_req=2,
+            num_state_slots_per_spec_req=2,
             parallel_drafting=False,
             use_eagle_block_drop=Mock(return_value=False),
         ),

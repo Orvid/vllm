@@ -44,6 +44,7 @@ from vllm.v1.attention.backend import (
     CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.ops.tree_attention import TREE_MASK_SPAN
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     EncoderOnlyAttentionSpec,
@@ -1680,7 +1681,7 @@ def build_flex_tree_mask(
         is_anchor = kv_idx == C
         node = kv_idx - (C + 1)
         is_node_key = (node >= 0) & (node < B)
-        node_j = torch.clamp(node, 0, 63)
+        node_j = torch.clamp(node, 0, TREE_MASK_SPAN - 1)
         arena = torch.clamp(q_idx - (C + 1), 0, B - 1)
         is_node_query = (q_idx >= C + 1) & (q_idx < C + 1 + B)
         bit = ((words[r, arena] >> node_j) & 1) != 0
@@ -1737,10 +1738,13 @@ def build_flex_tree_mask(
         word_scalar = words[r, arena]
         node_lo = torch.clamp(block_start - (C + 1)[:, None], 0, B)
         node_hi = torch.clamp(block_start + block_size - (C + 1)[:, None], 0, B)
-        # Node columns j in [node_lo, node_hi) of the block; when the whole 64
-        # columns fit use all-ones so bit 63 (the int64 sign bit) stays covered.
-        span = (node_hi - node_lo).clamp(0, 64)
-        node_bits = torch.where(span < 64, (1 << span) - 1, -span.new_full((), 1))
+        # Node columns j in [node_lo, node_hi) of the block; when the whole
+        # span fits use all-ones so the sign bit (the int64 word's last
+        # column) stays covered.
+        span = (node_hi - node_lo).clamp(0, TREE_MASK_SPAN)
+        node_bits = torch.where(
+            span < TREE_MASK_SPAN, (1 << span) - 1, -span.new_full((), 1)
+        )
         node_bits = node_bits << node_lo
         node_visible = is_node_query[:, None] & (
             (word_scalar[:, None] & node_bits) != 0

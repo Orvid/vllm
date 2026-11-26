@@ -391,8 +391,10 @@ class DraftTokenIds:
     # Per-request parent arena per drafted token, parallel to req_ids and
     # draft_token_ids: ``parents[i][j]`` is the arena of the token ``j``'s
     # parent (-1 = follows the anchor/context). A chain's parents are
-    # implicit (``j - 1``), so the field is None for non-tree methods and a
-    # request without a tree is ``[]``. Truncating the drafts truncates the
+    # implicit (``j - 1``), so the field is None for non-tree methods. When a
+    # tree batch is staged every request gets a full-width parent row; a
+    # treeless request's row is inert (it schedules no drafts, so the
+    # grammar DFS never walks it). Truncating the drafts truncates the
     # parents with the same slice.
     draft_parents: list[list[int]] | None = None
 

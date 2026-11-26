@@ -35,7 +35,11 @@ def test_init_speculator_dispatches_extract_hidden_states(monkeypatch):
     vllm_config = cast(
         Any,
         SimpleNamespace(
-            speculative_config=SimpleNamespace(method="extract_hidden_states")
+            speculative_config=SimpleNamespace(
+                method="extract_hidden_states",
+                use_tree=lambda: False,
+                use_ngram=lambda: False,
+            )
         ),
     )
     device = torch.device("cpu")

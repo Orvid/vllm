@@ -18,7 +18,7 @@ it unchanged: ``sampled [num_reqs, 1 + B]`` (int64; ``sampled[r, :num_sampled
 number of emitted tokens, ``num_accepted + 1``). The drawing conventions
 (processed distributions, per-request seeding, bit-identical reproducibility)
 and the traversal oracle live with the test-side reference
-``tests/.../reference_verifier.py``.
+``tests/v1/worker/gpu/spec_decode/tree/reference_verifier.py``.
 """
 
 import torch

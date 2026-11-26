@@ -117,12 +117,12 @@ class DraftTokensHandler:
             self.copy_event.record()
 
     def _stash_tree_packed(self, packed: torch.Tensor) -> None:
-        """Async-copy the packed tree batch to the host for the next get.
+        """Async-copy the packed tree batch's parent columns to the host.
 
-        One pinned D2H on the side stream carries every request's tree; the
+        One pinned D2H on the side stream carries every request's parents; the
         event sync happens on the scheduler side inside ``get_draft_tokens``.
-        The copy stops at the parents column: the scheduler reads only tokens
-        and parents (the grammar steer), not depths/words/num_nodes.
+        Only the parents column is copied: the scheduler reads nothing else
+        (the drafted tokens ride the draft-token copy).
 
         Args:
             packed: ``[num_reqs, 4 * W + 1]`` int64 rows in batch order
@@ -135,20 +135,20 @@ class DraftTokensHandler:
                 f"tree rows ({R}) do not match req_ids ({len(self.req_ids)}); "
                 "batched trees must be parallel to the batch requests."
             )
-        keep = 3 * ((cols - 1) // 4)
+        W = (cols - 1) // 4
         pinned = self._tree_pinned
-        if pinned is None or pinned.shape[0] < R or pinned.shape[1] != keep:
+        if pinned is None or pinned.shape[0] < R or pinned.shape[1] != W:
             self._tree_pinned = pinned = torch.empty(
-                (R, keep), dtype=torch.int64, device="cpu", pin_memory=True
+                (R, W), dtype=torch.int64, device="cpu", pin_memory=True
             )
         current_stream = torch.cuda.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
         with torch.cuda.stream(self.copy_stream):
-            pinned[:R].copy_(packed[:, :keep], non_blocking=True)
+            pinned[:R].copy_(packed[:, 2 * W : 3 * W], non_blocking=True)
             packed.record_stream(self.copy_stream)
             self.copy_event.record()
         self._tree_packed_np = pinned[:R].numpy()
-        self._tree_arr_w = (cols - 1) // 4
+        self._tree_arr_w = W
         self._tree_pending = True
 
     def _materialize_parents(self) -> list[list[int]] | None:
@@ -163,13 +163,10 @@ class DraftTokensHandler:
         self.copy_event.synchronize()
         packed = self._tree_packed_np
         assert packed is not None, "a pending tree stash must have staged rows"
-        W = self._tree_arr_w
-        # The copy kept tokens | depths | parents (3W columns), so the
-        # parents still sit at [2W, 3W). Only the parents cross the hop: the
-        # drafted tokens already ride in ``draft_tokens_np``, and the depths
-        # are re-derived from the parents by the grammar steer.
-        rows = packed.tolist()
-        out = [row[2 * W : 3 * W] for row in rows]
+        # The pinned copy holds only the parents column of each packed row;
+        # the drafted tokens already ride in ``draft_tokens_np``, and the
+        # depths are re-derived from the parents by the grammar steer.
+        out = packed.tolist()
         self._tree_pending = False
         self._tree_packed_np = None
         self._tree_arr_w = 0

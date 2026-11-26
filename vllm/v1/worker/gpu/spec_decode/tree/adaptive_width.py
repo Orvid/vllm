@@ -30,6 +30,7 @@ from collections import deque
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
@@ -57,9 +58,6 @@ _LOG_EVERY = 256
 # Every this many selections, verify a width with fewer cost samples than this.
 _EXPLORE_EVERY = 32
 _EXPLORE_MIN_SAMPLES = 8
-# Every this many selections, ranks re-broadcast their cost table and online
-# correction (the ranks' measured step times drift apart).
-_SYNC_EVERY = 32
 
 
 @triton.jit
@@ -313,21 +311,6 @@ class TreeWidthController:
         assert cost_ms.shape[0] == len(self.widths)
         self.cost_table = StepCostTable(cost_ms, ema_enabled=True)
 
-    def _sync_cost_state(self) -> None:
-        """Tensor-parallel ranks time their own steps, so their measured
-        corrections drift apart, but every rank must verify the same width
-        (their collectives mismatch otherwise) and draft the same trees.
-        Rank 0's table and correction decide: a tiny tensor broadcast, run
-        periodically from ``select`` rather than per step."""
-        group = get_tp_group() if self._tp_size > 1 else None
-        if group is None:
-            return
-        assert self.cost_table is not None
-        # torch.from_numpy shares the buffers, so the in-place broadcast
-        # refreshes the host tables directly.
-        group.broadcast(torch.from_numpy(self.cost_table.table), src=0)
-        group.broadcast(torch.from_numpy(self.cost_table.delta), src=0)
-
     def step_cost_ms(self, n: int) -> np.ndarray:
         """Expected step time per width for ``n`` requests: the profiled
         table plus each width's online correction."""
@@ -365,11 +348,27 @@ class TreeWidthController:
                 tree decode step, whose GPU time samples its width's cost.
 
         """
+        if self._tp_size <= 1:
+            return self._select(slots, timed)
+        # Tensor-parallel ranks must verify the same width (their collectives
+        # mismatch otherwise) and draft the same trees, but their polled
+        # acceptance curves and measured step times drift apart. Only rank 0
+        # runs the controller; every rank then reaches the CPU (gloo)
+        # broadcast below, including the controller's early returns, so no
+        # rank can wait alone. A CPU tensor keeps the choice off the CUDA
+        # stream (no per-step device sync).
+        group = get_tp_group()
+        choice = torch.empty(1, dtype=torch.int32)
+        if group.rank_in_group == 0:
+            choice[0] = self._select(slots, timed)
+        dist.broadcast(choice, src=group.ranks[0], group=group.cpu_group)
+        return int(choice[0])
+
+    def _select(self, slots: np.ndarray, timed: bool = True) -> int:
+        """Rank-local width choice (see :meth:`select`)."""
         n = len(slots)
         if self.cost_table is None or n == 0 or len(self.widths) == 1:
             return self.B
-        if self._num_selects % _SYNC_EVERY == 0:
-            self._sync_cost_state()
         self._poll()
         first = self.first_built_step[slots]
         known = self.host_curves[slots[(first >= 0) & (first <= self._applied_step)]]
@@ -417,19 +416,7 @@ class TreeWidthController:
                 self.widths[j],
             )
         self._time_step(j, n, timed)
-        width = self.widths[j]
-        if self._tp_size > 1:
-            # Tensor-parallel ranks time their own steps and poll the curve
-            # ring independently, so their choices drift apart; every rank
-            # must verify the same width (their collectives mismatch
-            # otherwise) and draft the same trees. Rank 0 decides: a one-int
-            # tensor broadcast per step.
-            choice = torch.empty(1, dtype=torch.int32, device=self.device)
-            if get_tp_group().rank_in_group == 0:
-                choice[0] = width
-            get_tp_group().broadcast(choice, src=0)
-            width = int(choice[0])
-        return width
+        return self.widths[j]
 
 
 def default_profile_request_counts(max_num_reqs: int) -> list[int]:

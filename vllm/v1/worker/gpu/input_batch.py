@@ -574,7 +574,8 @@ def prepare_tree_inputs(
     seq_lens: torch.Tensor,
     prefill_len: torch.Tensor,
     num_new_sampled_tokens: int = 1,
-    tree_batch: tuple[torch.Tensor, ...] | None = None,
+    *,
+    tree_batch: tuple[torch.Tensor, ...],
 ) -> None:
     """Rewrite the verify-block rows of requests that carry a tree.
 
@@ -621,9 +622,6 @@ def prepare_tree_inputs(
     """
     num_reqs = idx_mapping.shape[0]
     assert num_new_sampled_tokens == 1, "tree verify supports one anchor"
-    assert tree_batch is not None, (
-        "the device tree-block rewrite requires the batched tree_batch"
-    )
     tok, dep, widths_t = tree_batch
     assert tok.stride(0) == dep.stride(0) and tok.stride(1) == dep.stride(1) == 1
     # ``logits_indices`` was already written with these exact values by

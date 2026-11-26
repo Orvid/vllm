@@ -1049,9 +1049,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # The decode threshold is one anchor plus the per-request draft rows
         # (the static tree width under tree verification; equal to next_n for
         # chain methods), so a tree verify block is always a decode.
-        self.decode_threshold = max(
-            next_n, 1 + spec_config.num_draft_rows_per_req
-        ) if spec_config is not None else next_n
+        self.decode_threshold = (
+            max(next_n, 1 + spec_config.num_draft_rows_per_req)
+            if spec_config is not None
+            else next_n
+        )
         self.reorder_batch_threshold = None
         self.tree_max_nodes = 0
         self.tree_scratch_ratios: tuple[int, ...] = ()
