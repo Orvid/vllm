@@ -129,3 +129,90 @@ def build_tree_naive(
         child_mass = mass + float(sorted_logp[depth, row, c_rank])
         heapq.heappush(heap, (-child_mass, -mass, path + (c_rank,)))
     return _paths_to_draft(emitted, tokens, perm)
+
+
+def make_slot_layer(num_blocks, block_size, num_heads, head_dim, device="cuda"):
+    """Engine-style LBNHC per-layer view: ``(logical view, storage)``.
+
+    Physical storage is contiguous ``[num_blocks, block_size, num_heads,
+    head_dim]``; the view is the non-contiguous transpose
+    ``[num_blocks, num_heads, block_size, head_dim]``, exactly what
+    ``create_kv_cache_views`` yields under LBNHC. A physical slot ``s`` lives
+    at ``storage[s // block_size, s % block_size]``, so tests seed and read
+    through ``storage`` and hand ``view`` to the compactor.
+    """
+    storage = torch.zeros(
+        num_blocks,
+        block_size,
+        num_heads,
+        head_dim,
+        dtype=torch.float32,
+        device=device,
+    )
+    return storage.transpose(1, 2), storage
+
+
+class FakeBlockTables:
+    """Minimal stand-in for ``BlockTables.gather_block_tables``.
+
+    Holds one row-major int64 block table per KV group, indexed by request
+    (the identity gather on the rows under test).
+    """
+
+    def __init__(self, tables):
+        self._tables = list(tables)
+
+    def gather_block_tables(self, idx_mapping, num_reqs_padded=0):
+        del idx_mapping
+        return tuple(t[:num_reqs_padded] for t in self._tables)
+
+
+def make_manager(
+    *,
+    max_num_reqs: int = 4,
+    max_num_tokens: int = 256,
+    max_model_len: int = 512,
+    vocab_size: int = 128,
+    device=None,
+    use_pp: bool = False,
+    is_last_pp_rank: bool = True,
+    **overrides,
+):
+    """A ``TreeVerificationManager`` built through its real constructor, with
+    per-test field overrides.
+
+    Using the constructor (not ``object.__new__``) means every field exists and
+    new fields are picked up automatically; tests override only the surface
+    they drive (sampler, KV views, block tables, request states, verifier,
+    compactor) and leave the rest at constructor defaults.
+    """
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.tree.verification import (
+        TreeVerificationManager,
+    )
+
+    if device is None:
+        device = torch.device("cuda")
+    cfg = SimpleNamespace(
+        speculative_config=None,
+        compilation_config=SimpleNamespace(
+            static_forward_context={}, max_cudagraph_capture_size=None
+        ),
+    )
+    mgr = TreeVerificationManager(
+        vllm_config=cfg,  # type: ignore[arg-type]
+        max_num_reqs=max_num_reqs,
+        max_num_tokens=max_num_tokens,
+        max_model_len=max_model_len,
+        vocab_size=vocab_size,
+        device=device,
+        use_pp=use_pp,
+        is_last_pp_rank=is_last_pp_rank,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        cache_config=SimpleNamespace(),
+    )
+    mgr.speculative_config = None
+    for key, value in overrides.items():
+        setattr(mgr, key, value)
+    return mgr

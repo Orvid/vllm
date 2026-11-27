@@ -33,26 +33,13 @@ DEVICE = torch.device("cuda")
 def _manager(
     max_num_reqs: int = 4, max_num_tokens: int = 256
 ) -> TreeVerificationManager:
-    cfg = SimpleNamespace(
-        speculative_config=None,
-        compilation_config=SimpleNamespace(
-            static_forward_context={}, max_cudagraph_capture_size=None
-        ),
-    )
-    mgr = TreeVerificationManager(
-        vllm_config=cfg,  # type: ignore[arg-type]
+    from tests.v1.worker.gpu.spec_decode.tree.helpers import make_manager
+
+    return make_manager(
         max_num_reqs=max_num_reqs,
         max_num_tokens=max_num_tokens,
-        max_model_len=512,
-        vocab_size=128,
         device=DEVICE,
-        use_pp=False,
-        is_last_pp_rank=True,
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        cache_config=SimpleNamespace(),
     )
-    mgr.speculative_config = None
-    return mgr
 
 
 def _packed(tree: TreeDraft) -> torch.Tensor:

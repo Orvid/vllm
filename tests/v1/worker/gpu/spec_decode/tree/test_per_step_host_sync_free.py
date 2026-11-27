@@ -23,6 +23,11 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    FakeBlockTables,
+    make_manager,
+    make_slot_layer,
+)
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -104,31 +109,6 @@ class _CountingSync:
         return False
 
 
-def _make_slot_layer(num_blocks, block_size, num_heads, head_dim, device="cuda"):
-    """Engine-style LBNHC per-layer view: ``(view, storage)``.
-
-    The view is the non-contiguous transpose ``[num_blocks, num_heads,
-    block_size, head_dim]`` (strides ``(block_size * num_heads * head_dim,
-    head_dim, num_heads * head_dim, 1)``), exactly what
-    ``create_kv_cache_views`` yields under LBNHC.
-    """
-    storage = torch.zeros(
-        num_blocks, block_size, num_heads, head_dim, dtype=torch.float32, device=device
-    )
-    return storage.transpose(1, 2), storage
-
-
-class _FakeBlockTables:
-    """Stand-in for ``BlockTables.gather_block_tables`` (one group)."""
-
-    def __init__(self, table):
-        self._table = table
-
-    def gather_block_tables(self, idx_mapping, num_reqs_padded=0):
-        del idx_mapping
-        return [self._table[:num_reqs_padded]]
-
-
 def _fake_runner(device, tree_verifier, batch_size, vocab):
     """Minimal manager surface driving ``sample`` AND the real
     accepted-KV compactor (single LBNHC group) so both device paths run under
@@ -141,49 +121,46 @@ def _fake_runner(device, tree_verifier, batch_size, vocab):
         return logits
 
     block_sizes = 16
-    kv_view, _kv_storage = _make_slot_layer(2, block_sizes, 2, 4, device)
+    kv_view, _kv_storage = make_slot_layer(2, block_sizes, 2, 4, device)
     num_blocks = 8
     block_table = torch.zeros(batch_size, num_blocks, dtype=torch.long, device=device)
-    from vllm.v1.worker.gpu.spec_decode.tree.verification import (
-        TreeVerificationManager,
-    )
 
-    fake = object.__new__(TreeVerificationManager)
-    fake.tree_verifier = tree_verifier
-    fake.tree_width_ctl = None
-    fake.tree_recurrent = None
-    fake.sampler = SimpleNamespace(
-        sampling_states=ss,
+    fake = make_manager(
+        max_num_reqs=batch_size,
+        device=device,
+        tree_verifier=tree_verifier,
+        tree_width_ctl=None,
+        tree_recurrent=None,
+        sampler=SimpleNamespace(
+            sampling_states=ss,
+            req_states=SimpleNamespace(
+                prefill_len=SimpleNamespace(
+                    gpu=torch.zeros(batch_size, dtype=torch.int32, device=device)
+                )
+            ),
+            compute_nans=False,
+            needs_logits_processing=np.ones(batch_size, dtype=bool),
+            apply_sampling_params=apply_sampling_params,
+        ),
+        _kv_cache_views_by_name={"layer.0": kv_view},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    layer_names=["layer.0"],
+                    kv_cache_spec=SimpleNamespace(block_size=block_sizes),
+                )
+            ]
+        ),
+        block_tables=FakeBlockTables([block_table]),
         req_states=SimpleNamespace(
-            prefill_len=SimpleNamespace(
+            num_computed_tokens=SimpleNamespace(
                 gpu=torch.zeros(batch_size, dtype=torch.int32, device=device)
             )
         ),
-        compute_nans=False,
-        needs_logits_processing=np.ones(batch_size, dtype=bool),
-        apply_sampling_params=apply_sampling_params,
+        tree_ctx=None,
+        step_attn_metadata=None,
+        speculator=None,
     )
-    fake.device = device
-    fake.max_num_reqs = batch_size
-    fake.speculative_config = None
-    fake._kv_cache_views_by_name = {"layer.0": kv_view}
-    fake.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(
-                layer_names=["layer.0"],
-                kv_cache_spec=SimpleNamespace(block_size=block_sizes),
-            )
-        ]
-    )
-    fake.block_tables = _FakeBlockTables(block_table)
-    fake.req_states = SimpleNamespace(
-        num_computed_tokens=SimpleNamespace(
-            gpu=torch.zeros(batch_size, dtype=torch.int32, device=device)
-        )
-    )
-    fake.tree_ctx = None
-    fake.step_attn_metadata = None
-    fake.speculator = None
     # The compactor is built once from the profiling-time reservation in the
     # real runner (which raises if compaction runs without one). Build it
     # the same way here.

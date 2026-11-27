@@ -161,17 +161,14 @@ def test_new_request_never_reads_previous_occupant_curve():
 
 
 def _trim(width: int, sched: SchedulerOutput, structured: bool = False):
-    from vllm.v1.worker.gpu.spec_decode.tree.verification import (
-        TreeVerificationManager,
-    )
+    from tests.v1.worker.gpu.spec_decode.tree.helpers import make_manager
 
     sched.has_structured_output_requests = structured
-    mgr = object.__new__(TreeVerificationManager)
-    mgr.tree_width_ctl = types.SimpleNamespace(select=lambda slots, timed: width)
-    mgr.tree_pp_widths = None
-    mgr.tree_step_pure = False
-    mgr.parallel_config = types.SimpleNamespace(tensor_parallel_size=1)
-    mgr.req_states = types.SimpleNamespace(req_id_to_index={"a": 0, "b": 1, "c": 2})
+    mgr = make_manager(
+        tree_width_ctl=types.SimpleNamespace(select=lambda slots, timed: width),
+        tree_pp_widths=None,
+        req_states=types.SimpleNamespace(req_id_to_index={"a": 0, "b": 1, "c": 2}),
+    )
     return mgr.trim_verify_width(sched)
 
 

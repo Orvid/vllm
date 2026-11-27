@@ -18,6 +18,11 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.worker.gpu.spec_decode.tree.helpers import (
+    FakeBlockTables,
+    make_manager,
+    make_slot_layer,
+)
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     tree_verify_reference,
 )
@@ -33,47 +38,6 @@ class _SamplingParams(TypedDict, total=False):
     temperature: float
     top_k: int
     top_p: float
-
-
-def _make_slot_layer(num_slots, num_heads, head_dim, device="cuda", num_blocks=1):
-    """Engine-style LBNHC per-layer view: (logical view, physical storage).
-
-    Physical storage is the contiguous
-    ``[num_blocks, num_slots, num_heads, head_dim]`` array; the view is the
-    non-contiguous transpose ``[num_blocks, num_heads, num_slots, head_dim]``
-    (strides ``(num_slots * num_heads * head_dim, head_dim, num_heads *
-    head_dim, 1)``), exactly what ``create_kv_cache_views`` yields under
-    LBNHC. ``compact_accepted_chain`` addresses slot ``phys`` via the flat
-    ``phys * elems`` run, so tests seed/read through ``storage[0, phys]`` and
-    hand ``view`` to the primitive; ``num_blocks`` lets a fixture model the
-    kernel-block tables (one view block per table entry) at a realistic
-    slots-per-block size.
-    """
-    storage = torch.zeros(
-        num_blocks,
-        num_slots,
-        num_heads,
-        head_dim,
-        dtype=torch.float32,
-        device=device,
-    )
-    return storage.transpose(1, 2), storage
-
-
-class _FakeBlockTables:
-    """Minimal stand-in for ``BlockTables.gather_block_tables``.
-
-    Holds one row-major int64 block table per KV group, indexed by the padded
-    request id (the mapping is the identity on patch rows, which is not what is
-    under test here).
-    """
-
-    def __init__(self, tables):
-        self._tables = [t for t in tables]
-
-    def gather_block_tables(self, idx_mapping, num_reqs_padded=0):
-        del idx_mapping  # identity gather on request rows
-        return tuple(t[:num_reqs_padded] for t in self._tables)
 
 
 def _compute_tree_depths(parents: torch.Tensor) -> torch.Tensor:
@@ -343,9 +307,6 @@ def test_model_runner_df2t_tree_verify_output_contract():
         InputBuffers,
     )
     from vllm.v1.worker.gpu.sample.states import SamplingStates
-    from vllm.v1.worker.gpu.spec_decode.tree.verification import (
-        TreeVerificationManager,
-    )
 
     device = torch.device("cuda")
     num_reqs, B, vocab = 4, 6, 64
@@ -403,57 +364,57 @@ def test_model_runner_df2t_tree_verify_output_contract():
     # whose block-slot -> physical mapping is a constant offset per slot. C == 0
     # keeps every accepted slot inside block 0, so compaction always stays
     # within the view but still moves accepted KV to the canonical slot.
-    kv_view, kv_storage = _make_slot_layer(16, 2, 4, device)
+    kv_view, kv_storage = make_slot_layer(1, 16, 2, 4, device)
     block_table = torch.zeros(num_reqs, 1, dtype=torch.long, device=device)
 
-    fake_self = object.__new__(TreeVerificationManager)
-    fake_self.tree_verifier = tree_verifier
-    fake_self.tree_width_ctl = None
-    fake_self.tree_recurrent = None
-    fake_self.sampler = SimpleNamespace(
-        sampling_states=ss,
-        req_states=SimpleNamespace(prefill_len=prefill_len),
-        compute_nans=False,
-        needs_logits_processing=np.ones(num_reqs, dtype=bool),
-        apply_sampling_params=apply_sampling_params,
-    )
-    fake_self.device = device
-    fake_self.speculative_config = None
-    fake_self._kv_cache_views_by_name = {"layer.0": kv_view}
-    fake_self.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(
-                layer_names=["layer.0"],
-                kv_cache_spec=SimpleNamespace(block_size=16),
+    fake = make_manager(
+        max_num_reqs=num_reqs,
+        device=device,
+        tree_verifier=tree_verifier,
+        tree_width_ctl=None,
+        tree_recurrent=None,
+        sampler=SimpleNamespace(
+            sampling_states=ss,
+            req_states=SimpleNamespace(prefill_len=prefill_len),
+            compute_nans=False,
+            needs_logits_processing=np.ones(num_reqs, dtype=bool),
+            apply_sampling_params=apply_sampling_params,
+        ),
+        _kv_cache_views_by_name={"layer.0": kv_view},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    layer_names=["layer.0"],
+                    kv_cache_spec=SimpleNamespace(block_size=16),
+                )
+            ]
+        ),
+        block_tables=FakeBlockTables([block_table]),
+        req_states=SimpleNamespace(
+            num_computed_tokens=SimpleNamespace(
+                gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)
             )
-        ]
+        ),
+        tree_ctx=None,
+        step_attn_metadata=None,
+        speculator=None,
     )
-    fake_self.block_tables = _FakeBlockTables([block_table])
-    fake_self.req_states = SimpleNamespace(
-        num_computed_tokens=SimpleNamespace(
-            gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)
-        )
-    )
-    fake_self.tree_compaction = None
-    fake_self.tree_ctx = None
-    fake_self.step_attn_metadata = None
-    fake_self.speculator = None
     # The compactor is built once from the profiling-time reservation in the
     # real runner (which raises if compaction runs without one); build it
     # the same way here.
 
     from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
-    fake_self.tree_compaction = TreeKVCompaction(
+    fake.tree_compaction = TreeKVCompaction(
         num_reqs,
-        fake_self.chain_width(),
-        fake_self._kv_cache_views_by_name,
-        fake_self.kv_cache_config.kv_cache_groups,
+        fake.chain_width(),
+        fake._kv_cache_views_by_name,
+        fake.kv_cache_config.kv_cache_groups,
         device,
-        arena_span=fake_self.tree_verifier.accepted_arenas.shape[1] - 1,
+        arena_span=fake.tree_verifier.accepted_arenas.shape[1] - 1,
     )
 
-    out = fake_self.sample(logits, ib)
+    out = fake.sample(logits, ib)
     sampled, num_sampled = out.sampled_token_ids, out.num_sampled
 
     assert pipeline_calls, "df2t must route logits through the sampling pipeline"
@@ -487,9 +448,6 @@ def test_model_runner_df2t_tree_verify_mixed_batch():
         InputBuffers,
     )
     from vllm.v1.worker.gpu.sample.states import SamplingStates
-    from vllm.v1.worker.gpu.spec_decode.tree.verification import (
-        TreeVerificationManager,
-    )
 
     device = torch.device("cuda")
     vocab = 48
@@ -535,57 +493,57 @@ def test_model_runner_df2t_tree_verify_mixed_batch():
 
     # Real accepted-KV compaction wiring (not a stub), same minimal single-
     # group setup as the output-contract test.
-    kv_view, _kv_storage = _make_slot_layer(16, 2, 4, device)
+    kv_view, _kv_storage = make_slot_layer(1, 16, 2, 4, device)
     block_table = torch.zeros(num_reqs, 1, dtype=torch.long, device=device)
 
-    fake_self = object.__new__(TreeVerificationManager)
-    fake_self.tree_verifier = TreeVerifier(num_reqs, B, vocab, device)
-    fake_self.tree_width_ctl = None
-    fake_self.tree_recurrent = None
-    fake_self.sampler = SimpleNamespace(
-        sampling_states=ss,
-        req_states=SimpleNamespace(prefill_len=prefill_len),
-        compute_nans=False,
-        needs_logits_processing=np.ones(num_reqs, dtype=bool),
-        apply_sampling_params=apply_sampling_params,
-    )
-    fake_self.device = device
-    fake_self.speculative_config = None
-    fake_self._kv_cache_views_by_name = {"layer.0": kv_view}
-    fake_self.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(
-                layer_names=["layer.0"],
-                kv_cache_spec=SimpleNamespace(block_size=16),
+    fake = make_manager(
+        max_num_reqs=num_reqs,
+        device=device,
+        tree_verifier=TreeVerifier(num_reqs, B, vocab, device),
+        tree_width_ctl=None,
+        tree_recurrent=None,
+        sampler=SimpleNamespace(
+            sampling_states=ss,
+            req_states=SimpleNamespace(prefill_len=prefill_len),
+            compute_nans=False,
+            needs_logits_processing=np.ones(num_reqs, dtype=bool),
+            apply_sampling_params=apply_sampling_params,
+        ),
+        _kv_cache_views_by_name={"layer.0": kv_view},
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    layer_names=["layer.0"],
+                    kv_cache_spec=SimpleNamespace(block_size=16),
+                )
+            ]
+        ),
+        block_tables=FakeBlockTables([block_table]),
+        req_states=SimpleNamespace(
+            num_computed_tokens=SimpleNamespace(
+                gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)
             )
-        ]
+        ),
+        tree_ctx=None,
+        step_attn_metadata=None,
+        speculator=None,
     )
-    fake_self.block_tables = _FakeBlockTables([block_table])
-    fake_self.req_states = SimpleNamespace(
-        num_computed_tokens=SimpleNamespace(
-            gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)
-        )
-    )
-    fake_self.tree_compaction = None
-    fake_self.tree_ctx = None
-    fake_self.step_attn_metadata = None
-    fake_self.speculator = None
     # The compactor is built once from the profiling-time reservation in the
     # real runner (which raises if compaction runs without one); build it
     # the same way here.
 
     from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
-    fake_self.tree_compaction = TreeKVCompaction(
+    fake.tree_compaction = TreeKVCompaction(
         num_reqs,
-        fake_self.chain_width(),
-        fake_self._kv_cache_views_by_name,
-        fake_self.kv_cache_config.kv_cache_groups,
+        fake.chain_width(),
+        fake._kv_cache_views_by_name,
+        fake.kv_cache_config.kv_cache_groups,
         device,
-        arena_span=fake_self.tree_verifier.accepted_arenas.shape[1] - 1,
+        arena_span=fake.tree_verifier.accepted_arenas.shape[1] - 1,
     )
 
-    out = fake_self.sample(logits, ib)
+    out = fake.sample(logits, ib)
     sampled, num_sampled = out.sampled_token_ids, out.num_sampled
 
     assert sampled.shape == (num_reqs, 1 + 2)  # 1 + batch b_max (request 0)
@@ -640,9 +598,6 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
     from vllm.v1.kv_cache_interface import (
         FullAttentionSpec,
         UniformTypeKVCacheSpecs,
-    )
-    from vllm.v1.worker.gpu.spec_decode.tree.verification import (
-        TreeVerificationManager,
     )
 
     device = torch.device("cuda")
@@ -700,9 +655,7 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
     storages = {}
     for _, specs in enumerate(layer_specs):
         for name, h, d in specs:
-            views_by_name[name], storages[name] = _make_slot_layer(
-                4, h, d, device, num_blocks=64
-            )
+            views_by_name[name], storages[name] = make_slot_layer(64, 4, h, d, device)
             storages[name] = storages[name].reshape(-1, h, d)
 
     block_tables = [
@@ -739,21 +692,22 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
     storages["l.20"][int(r0_g1[3])] = _fill(2, 1, 5)
     storages["l.20"][canon1] = _fill(9, 1, 5)
 
-    fake_self = object.__new__(TreeVerificationManager)
-    fake_self.max_num_reqs = num_reqs
-    fake_self.speculative_config = SimpleNamespace(
-        tree_nodes_max=accepted_arenas.shape[1] - 1, max_tree_depth=16
+    fake = make_manager(
+        max_num_reqs=num_reqs,
+        device=device,
+        speculative_config=SimpleNamespace(
+            tree_nodes_max=accepted_arenas.shape[1] - 1, max_tree_depth=16
+        ),
+        tree_verifier=SimpleNamespace(
+            num_sampled=num_sampled, accepted_arenas=accepted_arenas
+        ),
+        _kv_cache_views_by_name=views_by_name,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        block_tables=FakeBlockTables(block_tables),
+        req_states=SimpleNamespace(
+            num_computed_tokens=SimpleNamespace(gpu=num_computed)
+        ),
     )
-    fake_self.tree_verifier = SimpleNamespace(
-        num_sampled=num_sampled, accepted_arenas=accepted_arenas
-    )
-    fake_self._kv_cache_views_by_name = views_by_name
-    fake_self.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
-    fake_self.block_tables = _FakeBlockTables(block_tables)
-    fake_self.req_states = SimpleNamespace(
-        num_computed_tokens=SimpleNamespace(gpu=num_computed)
-    )
-    fake_self.device = device
     ib = _tree_compaction_ib(num_reqs, trees)
 
     # The compactor is built once from the profiling-time reservation in the
@@ -762,15 +716,15 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
 
     from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
-    fake_self.tree_compaction = TreeKVCompaction(
+    fake.tree_compaction = TreeKVCompaction(
         num_reqs,
-        fake_self.chain_width(),
+        fake.chain_width(),
         views_by_name,
         groups,
         device,
         arena_span=accepted_arenas.shape[1] - 1,
     )
-    fake_self.compact_tree_accepted_kv(ib)
+    fake.compact_tree_accepted_kv(ib)
 
     # Request 0 / group 0: node1 scatter 160 -> canonical 123 and node2 scatter
     # 161 -> canonical 162; both scattered slots come back zeroed.
@@ -808,56 +762,53 @@ def test_model_runner_df2t_compaction_wiring_noop_cases():
     node, when the batch has no trees, or when the runner has no KV views."""
     from types import SimpleNamespace
 
-    from vllm.v1.worker.gpu.spec_decode.tree.verification import (
-        TreeVerificationManager,
-    )
-
     device = torch.device("cuda")
     num_reqs = 2
-    view, storage = _make_slot_layer(16, 2, 4, device)
+    view, storage = make_slot_layer(1, 16, 2, 4, device)
     storage.fill_(3.5)
     snapshot = storage.clone()
     block_table = torch.zeros(num_reqs, 1, dtype=torch.long, device=device)
 
     def _run(verifier, trees):
-        fake_self = object.__new__(TreeVerificationManager)
-        fake_self.max_num_reqs = num_reqs
-        fake_self.speculative_config = SimpleNamespace(
-            tree_nodes_max=verifier.accepted_arenas.shape[1] - 1,
-            max_tree_depth=16,
-        )
-        fake_self.tree_verifier = verifier
-        fake_self._kv_cache_views_by_name = {"layer.0": view}
-        fake_self.kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[
-                SimpleNamespace(
-                    layer_names=["layer.0"],
-                    kv_cache_spec=SimpleNamespace(block_size=16),
+        fake = make_manager(
+            max_num_reqs=num_reqs,
+            device=device,
+            speculative_config=SimpleNamespace(
+                tree_nodes_max=verifier.accepted_arenas.shape[1] - 1,
+                max_tree_depth=16,
+            ),
+            tree_verifier=verifier,
+            _kv_cache_views_by_name={"layer.0": view},
+            kv_cache_config=SimpleNamespace(
+                kv_cache_groups=[
+                    SimpleNamespace(
+                        layer_names=["layer.0"],
+                        kv_cache_spec=SimpleNamespace(block_size=16),
+                    )
+                ]
+            ),
+            block_tables=FakeBlockTables([block_table]),
+            req_states=SimpleNamespace(
+                num_computed_tokens=SimpleNamespace(
+                    gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)
                 )
-            ]
+            ),
         )
-        fake_self.block_tables = _FakeBlockTables([block_table])
-        fake_self.req_states = SimpleNamespace(
-            num_computed_tokens=SimpleNamespace(
-                gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)
-            )
-        )
-        fake_self.device = device
         ib = _tree_compaction_ib(num_reqs, trees)
         # The compactor is built once from the profiling-time reservation in
         # the real runner; build it the same way here instead of relying on
         # the runner's
         from vllm.v1.worker.gpu.spec_decode.tree.compaction import TreeKVCompaction
 
-        fake_self.tree_compaction = TreeKVCompaction(
+        fake.tree_compaction = TreeKVCompaction(
             num_reqs,
-            fake_self.chain_width(),
-            fake_self._kv_cache_views_by_name,
-            fake_self.kv_cache_config.kv_cache_groups,
+            fake.chain_width(),
+            fake._kv_cache_views_by_name,
+            fake.kv_cache_config.kv_cache_groups,
             device,
             arena_span=verifier.accepted_arenas.shape[1] - 1,
         )
-        fake_self.compact_tree_accepted_kv(ib)
+        fake.compact_tree_accepted_kv(ib)
 
     # Zero-accepted: num_sampled all <= 1 -> nothing written.
     _run(
@@ -881,19 +832,21 @@ def test_model_runner_df2t_compaction_wiring_noop_cases():
     assert torch.equal(storage, snapshot)
 
     # No KV views at all -> the manager returns before touching anything.
-    fake_self = object.__new__(TreeVerificationManager)
-    fake_self.tree_verifier = SimpleNamespace(
-        num_sampled=torch.tensor([3, 3], dtype=torch.int32, device=device),
-        accepted_arenas=torch.zeros(num_reqs, 8, dtype=torch.long, device=device),
+    fake = make_manager(
+        max_num_reqs=num_reqs,
+        device=device,
+        tree_verifier=SimpleNamespace(
+            num_sampled=torch.tensor([3, 3], dtype=torch.int32, device=device),
+            accepted_arenas=torch.zeros(num_reqs, 8, dtype=torch.long, device=device),
+        ),
+        _kv_cache_views_by_name=None,
+        block_tables=FakeBlockTables([block_table]),
+        req_states=SimpleNamespace(
+            num_computed_tokens=SimpleNamespace(
+                gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)
+            )
+        ),
     )
-    fake_self._kv_cache_views_by_name = None
-    fake_self.block_tables = _FakeBlockTables([block_table])
-    fake_self.req_states = SimpleNamespace(
-        num_computed_tokens=SimpleNamespace(
-            gpu=torch.zeros(num_reqs, dtype=torch.int32, device=device)
-        )
-    )
-    fake_self.device = device
     ib_no_attrs = _tree_compaction_ib(num_reqs, [None, None])
-    fake_self.compact_tree_accepted_kv(ib_no_attrs)
+    fake.compact_tree_accepted_kv(ib_no_attrs)
     assert torch.equal(storage, snapshot)
