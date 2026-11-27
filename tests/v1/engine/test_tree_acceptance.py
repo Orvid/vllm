@@ -119,7 +119,7 @@ def test_df2t_acceptance_above_degenerate_floor_and_lossless() -> None:
     enough to stay green in the high-acceptance regime, where each draft spans
     more tokens and the per-request draft count shrinks.
     """
-    ids, _, num_drafts, num_draft_tokens, num_accepted = _run_engine(
+    ids, probs, num_drafts, num_draft_tokens, num_accepted = _run_engine(
         "dflash", _PROMPTS, 64
     )
     min_drafts = _DRAFTS_PER_REQ_FLOOR * len(_PROMPTS)
@@ -128,18 +128,10 @@ def test_df2t_acceptance_above_degenerate_floor_and_lossless() -> None:
         f"({num_drafts / len(_PROMPTS):.1f} drafts/request)"
     )
     mean_accepted = num_accepted / num_drafts
-    print(
-        "\n  df2t acceptance:"
-        f" drafts={num_drafts} drafted={num_draft_tokens} accepted={num_accepted}"
-        f" mean_accepted/draft={mean_accepted:.3f}"
-        f" acceptance_length={1 + mean_accepted:.3f}",
-        flush=True,
-    )
     assert mean_accepted > 1.0, (
         "df2t acceptance collapsed to the degenerate floor "
         f"(mean accepted/draft {mean_accepted:.3f}); the drafter is not "
         "conditioning on the accepted chain."
     )
     ref_ids, ref_probs, *_ = _run_engine(None, _PROMPTS, 64)
-    got_ids, got_probs, *_ = _run_engine("dflash", _PROMPTS, 64)
-    assert_t0_parity(got_ids, ref_ids, got_probs, ref_probs, "acceptance parity")
+    assert_t0_parity(ids, ref_ids, probs, ref_probs, "acceptance parity")

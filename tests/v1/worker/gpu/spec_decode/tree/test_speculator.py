@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for tree drafting composed onto a drafter in ``init_speculator``."""
@@ -297,12 +296,21 @@ def test_generate_draft_builds_tree_and_draft_tokens() -> None:
         num_reqs * steps, device="cuda"
     )
 
+    # Nothing built yet: nothing to read (not an over-read).
+    assert _latest_drafts(spec) is None
+
     spec._generate_draft(num_reqs, num_reqs * steps, {}, {}, None)
+    assert spec._last_built_rows == num_reqs
 
     # latest_tree_drafts exposes one TreeDraft per request with real nodes.
     drafts = _latest_drafts(spec)
     assert drafts is not None and len(drafts) == num_reqs
     assert all(d is not None for d in drafts)
+    # Reading past the last build's width must fail closed: rows past it hold
+    # stale trees from an older batch.
+    assert _latest_drafts(spec, num_reqs) is not None
+    with pytest.raises(RuntimeError, match="over-read"):
+        _latest_drafts(spec, num_reqs + 1)
 
     # The serve-time tree must be the same top-B prefix tree the torch oracle
     # would produce from the same candidate transition scores: node count,
@@ -331,6 +339,13 @@ def test_generate_draft_builds_tree_and_draft_tokens() -> None:
         assert n >= width, "the tree must fill the per-step draft width"
         assert torch.equal(spec.draft_tokens[r], drafts[r].token_ids[:width])
 
+    # A replayed drafter graph reports its own width, and an over-read against
+    # it fails closed too.
+    spec._mark_draft_graph_built(1)
+    assert spec._last_built_rows == 1
+    with pytest.raises(RuntimeError, match="over-read"):
+        _latest_drafts(spec, num_reqs)
+
 
 def test_chain_config_builds_the_plain_drafter() -> None:
     """Without tree selection the same drafter verifies its chain: no tree
@@ -350,8 +365,8 @@ def test_chain_config_builds_the_plain_drafter() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_generate_draft_budget_below_num_spec_degrades_not_crashes() -> None:
-    """WS-A finding [7]: tree_budget x tree_s below num_speculative_tokens must
-    hit the v5 §3.4 degradation order (below L, shorten to a chain of
+    """A tree_budget x tree_s below num_speculative_tokens must
+    hit the §3.4 degradation order (below L, shorten to a chain of
     ``nodes_max``), not slice ``tree.token_ids`` past its ``nodes_max``-wide
     buffer. With tree_budget=16, tree_s=0.5 -> nodes_max=8 < num_spec=15, the
     build writes an 8-wide chain and the draft carry pads it to the tree-budget
@@ -399,54 +414,6 @@ def test_generate_draft_budget_below_num_spec_degrades_not_crashes() -> None:
         assert max(depths) <= spec.nodes_max, "degraded tree is depth-capped at B"
         # The carried draft row is the tree token ids, no out-of-bounds slice.
         assert torch.equal(spec.draft_tokens[r][:n], drafts[r].token_ids[:n])
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_latest_tree_drafts_fails_closed_on_over_read() -> None:
-    """Requesting more trees than the last build wrote must fail closed.
-
-    ``_latest_drafts(spec, num_reqs)`` reads the persistent TreeBuilder
-    buffers; rows past the last build's width hold stale trees from an older
-    batch, so an over-read must raise instead of handing out garbage. Covers
-    both the eager build (``_generate_draft``) and a replayed drafter graph
-    (``_mark_draft_graph_built``) width sources.
-    """
-    from vllm.v1.worker.gpu.spec_decode.tree.speculator import TreeSpeculatorMixin
-
-    torch.manual_seed(0)
-    spec = init_speculator(_fake_vllm_config(), torch.device("cuda"), _req_states())
-    assert isinstance(spec, TreeSpeculatorMixin)
-    num_reqs, steps = 2, spec.num_speculative_steps
-    K = spec.top_k
-
-    spec._run_model = lambda *_a, **_k: torch.randn(num_reqs * steps, 64, device="cuda")
-    spec.model = SimpleNamespace(
-        compute_candidates=lambda h: (
-            torch.randint(0, 512, (h.shape[0], K), device="cuda"),
-            torch.randn(h.shape[0], K, device="cuda"),
-        )
-    )
-    spec._score_candidates = lambda cand, unary, hidden: torch.randn(
-        cand.shape[0], cand.shape[1], K, K, device="cuda"
-    )
-    spec.sample_indices[: num_reqs * steps] = torch.arange(
-        num_reqs * steps, device="cuda"
-    )
-
-    # No build yet: nothing to read, None (not an over-read).
-    assert _latest_drafts(spec) is None
-
-    spec._generate_draft(num_reqs, num_reqs * steps, {}, {}, None)
-    assert spec._last_built_rows == num_reqs
-    assert _latest_drafts(spec, num_reqs) is not None
-    with pytest.raises(RuntimeError, match="over-read"):
-        _latest_drafts(spec, num_reqs + 1)
-
-    # A replayed drafter graph reports its own width.
-    spec._mark_draft_graph_built(1)
-    assert spec._last_built_rows == 1
-    with pytest.raises(RuntimeError, match="over-read"):
-        _latest_drafts(spec, num_reqs)
 
 
 def _tree_speculator_with_seams() -> Any:

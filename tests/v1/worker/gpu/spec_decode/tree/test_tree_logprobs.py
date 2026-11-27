@@ -6,9 +6,6 @@ The tree verify block emits, per request, one token per chain depth (the
 accepted path + the terminal/resampled token). A ``logprobs`` request used to
 raise NotImplementedError inside the worker on the first verify step (killing
 the engine); these tests pin the fix: per-emitted-token logprobs gathered
-
-
-
 from the fully processed distribution at the row each token was actually
 drawn from.
 
@@ -47,7 +44,7 @@ def _chain_tree(
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_df2ttree_logprobs_matches_reference(device):
+def test_tree_logprobs_matches_reference(device):
     R, B, V = 3, 6, 32
     g = torch.Generator(device=device).manual_seed(3)
     target_logits = torch.randn(R, 1 + B, V, generator=g, device=device) * 0.9
@@ -111,7 +108,7 @@ def test_df2ttree_logprobs_matches_reference(device):
 
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_df2ttree_logprobs_none_when_unrequested(device):
+def test_tree_logprobs_none_when_unrequested(device):
     R, B, V = 2, 4, 16
     target_logits = torch.randn(R, 1 + B, V, device=device)
     token_ids, parents, num_nodes = _chain_tree(R, B, device)

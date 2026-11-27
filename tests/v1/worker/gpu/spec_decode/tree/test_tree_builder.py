@@ -79,7 +79,7 @@ def test_triton_builder_clamps_when_fewer_prefixes():
 
 
 def test_triton_builder_matches_naive_at_depth_sixteen():
-    """The Stage-0 L=16 depth cap packs: a 16-deep path can set the int64 sign
+    """The L=16 depth cap packs: a 16-deep path can set the int64 sign
     bit, so the heap tie-break must compare paths unsignedly; on real (rarely
     tying) scores the emitted tree still matches the torch reference."""
     R, L, K, B = 2, 16, 4, 12

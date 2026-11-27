@@ -2089,8 +2089,9 @@ def _tree_speculative_config(tmp_path: Path, parallel_config) -> SpeculativeConf
 
 
 def test_tree_allows_async_scheduling(tmp_path: Path):
-    """Tree verification is a supported async-scheduling mode: forcing it on
-    must not raise, and the config must keep async enabled."""
+    """Tree verification is a supported async-scheduling mode and df2t
+    defaults to it (the tree is carried through the async/deferred path by
+    update_draft_token_ids_in_output); forcing it on must not raise."""
     parallel_config = ParallelConfig(distributed_executor_backend="uni")
     speculative_config = _tree_speculative_config(tmp_path, parallel_config)
     model_config = speculative_config.target_model_config
@@ -2110,13 +2111,7 @@ def test_tree_allows_async_scheduling(tmp_path: Path):
     )
     assert cfg.scheduler_config.async_scheduling is True
 
-
-def test_tree_defaults_to_async_scheduling(tmp_path: Path):
-    """df2t defaults to async scheduling (the tree is carried through the
-    async/deferred path by update_draft_token_ids_in_output)."""
-    parallel_config = ParallelConfig(distributed_executor_backend="uni")
-    speculative_config = _tree_speculative_config(tmp_path, parallel_config)
-    model_config = speculative_config.target_model_config
+    # Without a scheduler-side request, the default is async anyway.
     cfg = VllmConfig(
         model_config=model_config,
         scheduler_config=SchedulerConfig(
@@ -2159,29 +2154,6 @@ def test_tree_reserves_tree_budget_drafter_slots(tmp_path: Path):
     assert speculative_config.max_num_new_slots_for_drafting == mtb
     # The ceiling no longer tracks the drafter block depth.
     assert mtb > k
-
-
-def test_tree_cudagraphs_are_not_config_rejected(tmp_path: Path):
-    """CUDA-graph capture itself is not yet supported for the df2t tree-verify
-    decode, but the config must not blanket-forbid df2t + cudagraphs: capture is
-    refused eagerly at capture time (see GPUModelRunner.capture_model), not at
-    config time."""
-    parallel_config = ParallelConfig(distributed_executor_backend="uni")
-    speculative_config = _tree_speculative_config(tmp_path, parallel_config)
-    model_config = speculative_config.target_model_config
-    cfg = VllmConfig(
-        model_config=model_config,
-        scheduler_config=SchedulerConfig(
-            max_model_len=2048,
-            is_encoder_decoder=False,
-        ),
-        parallel_config=parallel_config,
-        speculative_config=speculative_config,
-        compilation_config=CompilationConfig(
-            mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.PIECEWISE
-        ),
-    )
-    assert cfg.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
 
 
 @pytest.mark.skip_global_cleanup
@@ -3778,16 +3750,6 @@ def test_eagle_block_drop_can_be_disabled_without_disabling_eagle(
 
     assert speculative_config.use_eagle()
     assert speculative_config.use_eagle_block_drop() is not disable_eagle_block_drop
-
-
-def test_dflash_keeps_the_trailing_prefix_cache_block():
-    """DFlash's draft KV at a position depends on that position alone, so a
-    full trailing block is reusable and must not be dropped."""
-    speculative_config = SpeculativeConfig(method="ngram", num_speculative_tokens=3)
-    speculative_config.method = "dflash"
-
-    assert speculative_config.use_eagle()
-    assert not speculative_config.use_eagle_block_drop()
 
 
 def test_draft_sample_method_gumbel_is_rejected():

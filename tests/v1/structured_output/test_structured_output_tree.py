@@ -127,7 +127,7 @@ def _reference_rows(manager, request, tree: _Tree) -> list[torch.Tensor]:
     assert structured_req is not None
     grammar = structured_req.grammar
     assert isinstance(grammar, StructuredOutputGrammar)
-    nwords = (getattr(grammar, "vocab_size") + 31) // 32
+    nwords = (grammar.vocab_size + 31) // 32
     stashed = _stashed(tree)
     chains = _tree_node_chains(list(stashed.parents), list(stashed.token_ids))
     rows = []

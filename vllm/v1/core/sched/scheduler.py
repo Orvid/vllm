@@ -2687,10 +2687,9 @@ class Scheduler(SchedulerInterface):
                 request.draft_parents = None
                 continue
 
-            # The carry must be current before validation: ``validate_tokens``
-            # skips the linear-chain check while the request has tree parents,
-            # and the previous step's value is None on a request's first
-            # draft (after prefill/chunk/preemption).
+            # Keep the carry current for validate_tokens, which skips the
+            # linear-chain check only while a request has tree parents (a
+            # first draft starts with None).
             request.draft_parents = parents[i] if parents is not None else None
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.validate_tokens(
@@ -2723,11 +2722,8 @@ class Scheduler(SchedulerInterface):
             # Trim drafts to scheduled number of spec tokens
             # (needed for chunked prefill case for example).
             del spec_token_ids[orig_num_spec_tokens:]
-            # The carry must be current before validation: ``validate_tokens``
-            # skips the linear-chain check while the request has tree parents.
-            # The drafts were trimmed to the scheduled count, so the parents
-            # ride along with the same slice (the deferred path never sets
-            # request.spec_token_ids, so no schedule-time trim can run).
+            # Keep the carry current for validate_tokens; the trimmed drafts
+            # slice the parents identically.
             req_parents = parents[i] if parents is not None else None
             request.draft_parents = (
                 req_parents[:orig_num_spec_tokens] if req_parents is not None else None

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 import dataclasses
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -2413,8 +2412,7 @@ def test_scheduler_carries_tree_draft_to_scheduled_output():
 def test_scheduler_trims_tree_to_scheduled_spec_token_count():
     """Budget-boundary scheduling trims draft tokens to
     ``num_scheduled_spec_tokens``; the parents must be trimmed to the same
-    count so the tree and scheduled tokens agree at the Task-6 consume
-    point."""
+    count so the tree and scheduled tokens agree at the consume point."""
     scheduler = create_scheduler(
         num_speculative_tokens=3,
         max_num_seqs=2,

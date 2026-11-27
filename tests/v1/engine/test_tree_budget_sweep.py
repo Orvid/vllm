@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """M1 measurability sweep: tree@B over a fixed depth L=12 must actually be
-expressed, and acceptance must track B (WS-A finding [10]).
+expressed, and acceptance must track B.
 
 Before the tree-budget decoupling, the scheduler reserved ``num_speculative_tokens``
 draft slots per request and the speculator kept only the first ``num_spec``

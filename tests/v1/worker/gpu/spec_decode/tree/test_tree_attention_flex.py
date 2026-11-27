@@ -518,30 +518,3 @@ def test_flex_tree_mask_gates_attention(qwen3_config_path):
     torch.testing.assert_close(
         backend_output.float(), sdpa_output.float(), rtol=2e-2, atol=2e-2
     )
-
-
-def _fake_flex_metadata(doc_ids: torch.Tensor) -> FlexAttentionMetadata:
-    """Uninitialised FlexAttentionMetadata (real class, so the runner's
-    isinstance gate passes) with only the fields the tree verify attach helper and the
-    assertions touch."""
-    meta = object.__new__(FlexAttentionMetadata)
-    meta.doc_ids = doc_ids
-    meta.persistent_doc_ids = doc_ids
-    meta.logical_mask_mod = None
-    meta.block_sparsity_hint = None
-    meta.mask_mod = None
-    meta.direct_build = False
-    meta.block_mask = None
-    meta.build_calls = 0
-
-    def get_mask_mod():
-        return meta.logical_mask_mod
-
-    def build_block_mask():
-        meta.build_calls += 1
-        meta.block_mask = object()
-        return meta.block_mask
-
-    meta.get_mask_mod = get_mask_mod
-    meta.build_block_mask = build_block_mask
-    return meta

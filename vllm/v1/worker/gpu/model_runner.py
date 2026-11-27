@@ -510,11 +510,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
 
-        # Tree verification verifies the static tree width (the uniform
-        # decode-graph width, which can exceed the drafter block depth);
-        # every other path keeps upstream's steps + newly-sampled-tokens
-        # expression (a diffusion canvas declares zero, so its decode query
-        # stays the canvas length).
         self.decode_query_len = _resolve_decode_query_len(
             self.speculative_config,
             self.num_speculative_steps,

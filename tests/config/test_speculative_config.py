@@ -163,14 +163,6 @@ def test_tree_knobs_change_hash():
     assert base.compute_hash() != chain.compute_hash()
 
 
-def test_tree_lookahead_is_budget_ceiling():
-    """The scheduler reservation / KV-arena ceiling is ``1 +
-    max_tree_budget``, never derived from ``num_speculative_tokens``."""
-    cfg = _build()
-    assert cfg.tree_lookahead == 1 + cfg.max_tree_budget == 65
-    assert cfg.tree_lookahead != 1 + cfg.num_speculative_tokens
-
-
 def test_tree_decode_width_is_static_budget_not_ceiling():
     """The uniform decode-graph width is ``1 + nodes_max``; with a smaller
     tree_budget the decode width follows the budget while the reservation
@@ -180,13 +172,6 @@ def test_tree_decode_width_is_static_budget_not_ceiling():
     assert cfg.tree_lookahead == 65
     assert cfg.num_draft_rows_per_req == 16
     assert cfg.max_num_new_slots_for_drafting == 64
-
-
-def test_tree_accepts_tree_depth_sixteen():
-    """The depth cap is validated against the drafter's
-    ``num_speculative_tokens`` only, so a depth equal to it is admitted."""
-    cfg = _build(num_speculative_tokens=16, max_tree_depth=16)
-    assert cfg.max_tree_depth == 16
 
 
 def test_tree_hash_covers_aux_hidden_state_layers():

@@ -63,7 +63,6 @@ class DraftTokensHandler:
         # materialized from it in ``get_draft_tokens`` after
         # ``self.copy_event``. The pinned buffer grows to the largest batch.
         self._tree_packed_np: np.ndarray | None = None
-        self._tree_arr_w: int = 0
         self._tree_pinned: torch.Tensor | None = None
         # True while a stashed tree batch is awaiting ``get_draft_tokens``. The
         # pinned buffers are single-buffered, so re-stashing before the previous
@@ -148,7 +147,6 @@ class DraftTokensHandler:
             packed.record_stream(self.copy_stream)
             self.copy_event.record()
         self._tree_packed_np = pinned[:R].numpy()
-        self._tree_arr_w = W
         self._tree_pending = True
 
     def _materialize_parents(self) -> list[list[int]] | None:
@@ -169,7 +167,6 @@ class DraftTokensHandler:
         out = packed.tolist()
         self._tree_pending = False
         self._tree_packed_np = None
-        self._tree_arr_w = 0
         return out
 
     def get_draft_tokens(self) -> DraftTokenIds | None:

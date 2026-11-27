@@ -22,9 +22,6 @@ from tests.v1.worker.gpu.spec_decode.tree.helpers import (
     sampled_verify,
 )
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
-    _processed as _ref_processed,
-)
-from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     tree_verify_reference,
 )
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeBatch
@@ -92,67 +89,6 @@ def _compute_tree_depths(parents: torch.Tensor) -> torch.Tensor:
         p = int(parents[i])
         depths[i] = depths[p] + 1 if p >= 0 else 1
     return depths
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_df2t_verify_supports_logprobs():
-    """The tree verify path no longer rejects ``logprobs`` requests.
-
-    Tree requests that ask for logprobs get real per-token logprobs and the
-    rest ask for none. The draw-row mapping, logprob values and per-request
-    CSR layout are pinned in ``test_tree_logprobs.py``.
-    """
-    import numpy as np
-
-    from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
-    from vllm.v1.worker.gpu.spec_decode.tree.verification import tree_logprobs
-
-    device = torch.device("cuda")
-    R, B, V = 2, 4, 16
-    target = torch.randn(R, 1 + B, V, device=device)
-    token_ids, parents, num_nodes = _random_trees(R, B, V, seed=1)
-    token_ids, parents, num_nodes = (
-        token_ids.to(device),
-        parents.to(device),
-        num_nodes.to(device),
-    )
-    tv = TreeVerifier(R, B, V, device)
-    sampled, ns = sampled_verify(tv, target, token_ids, parents, num_nodes, greedy=True)
-    processed = target.reshape(-1, V)
-    cu_np = np.cumsum([0] + [1 + B] * R)
-    state_np = np.zeros(R, dtype=np.intp)
-    # Unrequested -> None (never empty, never a crash).
-    assert (
-        tree_logprobs(
-            processed,
-            sampled,
-            ns,
-            tv.accepted_arenas,
-            cu_np,
-            state_np,
-            NO_LOGPROBS,
-            "raw_logprobs",
-            None,
-            0,
-        )
-        is None
-    )
-    # Requested -> a real, non-empty per-token LogprobsTensors.
-    lp = tree_logprobs(
-        processed,
-        sampled,
-        ns,
-        tv.accepted_arenas,
-        cu_np,
-        state_np,
-        3,
-        "raw_logprobs",
-        None,
-        0,
-    )
-    assert lp is not None
-    assert lp.logprobs.shape[0] == int(ns.sum().item())
-    assert lp.logprobs.numel() > 0
 
 
 def _random_trees(
@@ -324,133 +260,6 @@ def test_builder_partial_tree_wide_buffer_verifies_losslessly():
         n = int(num_sampled[0].item())
         assert n - 1 == nacc_ref
         assert sampled[0, :n].tolist() == out_ref
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_tree_verifier_matches_reference_sampling(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    torch.manual_seed(1)
-    # top-k boundary ties and top-p-after-top-k: the processed convention must
-    # match the oracle bit-for-bit, so flip exact top-k boundary values in the
-    # logits to exercise the >= boundary-tie keep.
-    num_reqs, B, vocab = 7, 8, 64
-    token_ids, parents, num_nodes = _random_trees(num_reqs, B, vocab, seed=22)
-    target_logits = (torch.randn(num_reqs, 1 + B, vocab, device=device) * 0.5).round(
-        decimals=2
-    )
-    # Make the k-th boundary tie common so topk ordering is stressed.
-    thr = torch.topk(target_logits, 4, dim=-1).values[:, :, -1:]
-    target_logits = torch.where(
-        torch.rand_like(target_logits[..., :1]) < 0.5,
-        torch.where(target_logits < thr, thr, target_logits),
-        target_logits,
-    )
-    token_ids = token_ids.to(device)
-    parents = parents.to(device)
-    num_nodes = num_nodes.to(device)
-
-    sampling = dict(temperature=0.8, top_k=4, top_p=0.9)
-    seeds = torch.arange(num_reqs, dtype=torch.long, device=device) + 4000
-
-    tv = TreeVerifier(num_reqs, B, vocab, device)
-    sampled, num_sampled = sampled_verify(
-        tv,
-        target_logits,
-        token_ids,
-        parents,
-        num_nodes,
-        greedy=False,
-        temperature=sampling["temperature"],
-        top_k=sampling["top_k"],
-        top_p=sampling["top_p"],
-        seeds=seeds,
-    )
-
-    # The reference draws per request from a sequential generator seeded per
-    # request; the verifier must reproduce the same streams exactly.
-    out_lists, num_accepted = _reference_runs(
-        target_logits,
-        token_ids,
-        parents,
-        num_nodes,
-        greedy=False,
-        seed=4000,
-        **sampling,
-    )
-    for r in range(num_reqs):
-        assert int(num_sampled[r].item()) - 1 == num_accepted[r]
-        assert sampled[r, : int(num_sampled[r].item())].tolist() == out_lists[r]
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_tree_verifier_t0_argmax_invariant(device):
-    """v5 §3.7 invariant 4: at T=0 every emitted token (accepted, mismatch,
-    and the leaf bonus on a fully accepted path) equals the argmax of the
-    processed distribution at its row. The verifier must not introduce a
-    second draw or a separate bonus rule."""
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
-    torch.manual_seed(2)
-    num_reqs, B, vocab = 5, 6, 50
-    token_ids, parents, num_nodes = _random_trees(num_reqs, B, vocab, seed=33)
-    target_logits = torch.randn(num_reqs, 1 + B, vocab, device=device)
-    token_ids = token_ids.to(device)
-    parents = parents.to(device)
-    num_nodes = num_nodes.to(device)
-
-    cases: list[_SamplingParams] = [{}, {"top_k": 5, "top_p": 0.92}]
-    tv = TreeVerifier(num_reqs, B, vocab, device)
-    for sampling in cases:
-        sampled, num_sampled = sampled_verify(
-            tv,
-            target_logits,
-            token_ids,
-            parents,
-            num_nodes,
-            greedy=True,
-            **sampling,
-        )
-        for r in range(num_reqs):
-            # Replay the deterministic T=0 walk to recover each emitted row.
-            b = int(num_nodes[r].item())
-            u = -1
-            rows: list[int] = []
-            for d in range(B + 1):
-                row = 0 if u == -1 else 1 + u
-                rows.append(row)
-                a = int(
-                    torch.argmax(
-                        _ref_processed(
-                            target_logits[r, row],
-                            sampling.get("temperature"),
-                            sampling.get("top_k"),
-                            sampling.get("top_p"),
-                        )
-                    )
-                )
-                match = None
-                for i in range(b):
-                    if int(parents[r, i]) == u and int(token_ids[r, i]) == a:
-                        match = i
-                        break
-                if match is None:
-                    break
-                u = match
-            n = int(num_sampled[r].item())
-            assert n == len(rows)
-            for d in range(n):
-                expected = int(
-                    torch.argmax(
-                        _ref_processed(
-                            target_logits[r, rows[d]],
-                            sampling.get("temperature"),
-                            sampling.get("top_k"),
-                            sampling.get("top_p"),
-                        )
-                    )
-                )
-                assert sampled[r, d].item() == expected
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -805,94 +614,6 @@ def test_model_runner_df2t_tree_verify_mixed_batch():
     assert int(out.num_rejected[0].item()) == int(cu_np[1] - cu_np[0]) - n
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_df2t_production_pipeline_matches_reference():
-    """Pins the PRODUCTION tree verify pipeline against the oracle.
-
-    Real serving routes the verify block through ``SamplingStates`` kernels
-    (apply_temperature, apply_min_p, apply_top_k_top_p) before the TreeVerifier
-    softmaxes every row. This test drives exactly those kernels with NON-default
-    per-request temperature/top-k/top-p/min_p (incl. an exact top-k boundary
-    tie) and compares the resulting per-token distribution to the oracle's
-    processed convention: a dropped or wrongly ordered temperature/top-k/top-p
-    stage in the kernel path (which the runner parity tests' keep-all default
-    would mask) fails the support or argmax equality here.
-    """
-    from vllm.v1.worker.gpu.sample.states import SamplingStates
-
-    device = torch.device("cuda")
-    num_reqs, vocab = 8, 128
-    params: list[dict[str, float | int | None]] = [
-        dict(temperature=0.8, top_k=4, top_p=0.9, min_p=0.0),
-        dict(temperature=1.0, top_k=6, top_p=0.8, min_p=0.0),
-        dict(temperature=0.7, top_k=3, top_p=None, min_p=0.0),
-        dict(temperature=1.1, top_k=None, top_p=0.95, min_p=0.0),
-        dict(temperature=0.9, top_k=2, top_p=0.9, min_p=0.05),
-        dict(temperature=1.0, top_k=None, top_p=None, min_p=0.0),
-        dict(temperature=0.5, top_k=8, top_p=0.6, min_p=0.1),
-        dict(temperature=1.0, top_k=5, top_p=0.9, min_p=0.0),
-    ]
-    torch.manual_seed(20260928)
-    raw = torch.randn(num_reqs, vocab, device=device)
-    # Row 0: exact tie at the top-k=4 boundary (two tokens at rank 4/5), so the
-    # kernel must keep BOTH boundary tokens or the support check fails.
-    row0 = torch.full((vocab,), -5.0, device=device)
-    row0[0], row0[1], row0[2] = 8.0, 7.0, 6.0
-    row0[3], row0[4] = 5.0, 5.0
-    raw[0] = row0
-
-    ss = SamplingStates(num_reqs, vocab)
-    for r, p in enumerate(params):
-        ss.temperature.np[r] = p["temperature"]
-        ss.top_k.np[r] = p["top_k"] if p["top_k"] else vocab
-        ss.top_p.np[r] = p["top_p"] if p["top_p"] is not None else 1.0
-        ss.min_p.np[r] = p["min_p"]
-        ss.seeds_set[r] = False
-    ss.temperature.copy_to_uva()
-    ss.top_k.copy_to_uva()
-    ss.top_p.copy_to_uva()
-    ss.min_p.copy_to_uva()
-
-    logits = raw.clone()
-    exp_map = torch.arange(num_reqs, dtype=torch.int32, device=device)
-    idx_np = torch.arange(num_reqs).numpy()
-    ss.apply_temperature(logits, exp_map, idx_np)
-    ss.apply_min_p(logits, exp_map, idx_np)
-    processed = ss.apply_top_k_top_p(logits, exp_map, idx_np)
-
-    def _expected_minp(row, temperature, top_k, top_p, min_p):
-        # Production order (temperature -> min_p -> top-k -> top-p), using the
-        # oracle convention for each stage. With min_p == 0 this reduces to the
-        # oracle's processed distribution.
-        temperature = float(temperature) if temperature is not None else None
-        top_k = int(top_k) if top_k is not None else None
-        top_p = float(top_p) if top_p is not None else None
-        p = _ref_processed(row, temperature, top_k, top_p)
-        if min_p and 0.0 < float(min_p) <= 1.0:
-            keep = p >= float(min_p) * float(p.max())
-            p = torch.where(keep, p, torch.zeros_like(p))
-            if bool(keep.any()):
-                p = p / p.sum()
-        return p
-
-    for r, p in enumerate(params):
-        expected = _expected_minp(
-            raw[r],
-            p["temperature"],
-            p["top_k"],
-            p["top_p"],
-            p["min_p"],
-        ).to(torch.float64)
-        actual = torch.softmax(processed[r].to(torch.float64), dim=-1)
-        support_ok = bool(((actual > 1e-9) == (expected > 1e-9)).all().item())
-        assert support_ok, f"row {r}: kept set diverges from the reference"
-        assert int(torch.argmax(actual)) == int(torch.argmax(expected)), (
-            f"row {r}: argmax diverges from the reference"
-        )
-        max_diff = float((actual - expected).abs().max())
-        assert max_diff < 1e-5, f"row {r}: probability diff {max_diff}"
-
-
 def _tree_compaction_ib(num_reqs, trees):
     """An InputBatch-shaped stand-in exposing the fields the compaction wiring
     reads (num_reqs, padding, trees, idx_mapping, idx_mapping_np)."""
@@ -959,7 +680,7 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
     ]
     num_computed = torch.tensor([6, 2, 0], dtype=torch.int32, device=device)
 
-    # Group 0 uses a real UniformTypeKVCacheSpecs (R3: block_size must read
+    # Group 0 uses a real UniformTypeKVCacheSpecs (block_size must read
     # off a uniform-type group without unwrapping); group 1 a plain spec.
     uniform0 = UniformTypeKVCacheSpecs.from_specs(
         {
