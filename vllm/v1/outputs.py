@@ -364,25 +364,6 @@ class AsyncModelRunnerOutput(ABC):
 
 
 @dataclass
-class StashedTree:
-    # Python-list form of a per-request tree carry; the only form that crosses
-    # the worker -> scheduler hop (plain ints, not GPU tensors). The grammar
-    # steer reads the tree's node tokens and parent arenas; the device side
-    # keeps its own packed form.
-    token_ids: list[int]
-    parents: list[int]
-
-    def truncated(self, n: int) -> "StashedTree":
-        """First ``n`` nodes; parents are prefix-closed (``parents[i] < i``), so
-        the slice is still a valid tree and agrees with a draft-token list
-        trimmed to ``n``."""
-        return StashedTree(
-            token_ids=self.token_ids[:n],
-            parents=self.parents[:n],
-        )
-
-
-@dataclass
 class DraftTokenIds:
     # [num_reqs]
     req_ids: list[str]

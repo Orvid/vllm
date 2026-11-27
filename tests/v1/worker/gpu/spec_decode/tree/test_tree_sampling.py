@@ -18,10 +18,6 @@ draws are seeded per (request seed, position).
 import pytest
 import torch
 
-from tests.v1.worker.gpu.spec_decode.tree.helpers import sampled_verify
-from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
-    tree_verify_reference,
-)
 from vllm.v1.worker.gpu.sample.bad_words import apply_bad_words
 from vllm.v1.worker.gpu.sample.penalties import apply_penalties
 from vllm.v1.worker.gpu.sample.thinking_budget import (
@@ -402,43 +398,3 @@ def test_df2t_serving_draws_seeded_per_position():
     assert torch.equal(draw(10), draw(10))  # reproducible
     firsts = [draw(10 + 7 * k).tolist() for k in range(6)]
     assert any(len({row[i] for row in firsts}) >= 2 for i in range(R)), firsts
-
-    # The reference-oracle verifier's seeded path stays reproducible.
-    target = logits.view(R, rows, V)
-    s1 = seeds * 31 + 5
-    tv = TreeVerifier(R, B, V, device)
-    s_a, ns_a = sampled_verify(
-        tv, target, token_ids, parents, num_nodes, greedy=False, seeds=s1
-    )
-    tv_b = TreeVerifier(R, B, V, device)
-    s_b, ns_b = sampled_verify(
-        tv_b, target, token_ids, parents, num_nodes, greedy=False, seeds=s1
-    )
-    assert torch.equal(s_a, s_b) and torch.equal(ns_a, ns_b)
-    raw = seeds
-
-    # Mixed batch: the seeded lane is reproducible; -1 lanes draw from the
-    # global RNG (advancing between calls) and never crash.
-    mixed = torch.tensor([-1, 777, -1], dtype=torch.long, device=device)
-    tv_c = TreeVerifier(R, B, V, device)
-    s_c, _ = sampled_verify(
-        tv_c, target, token_ids, parents, num_nodes, greedy=False, seeds=mixed
-    )
-    tv_d = TreeVerifier(R, B, V, device)
-    s_d, _ = sampled_verify(
-        tv_d, target, token_ids, parents, num_nodes, greedy=False, seeds=mixed
-    )
-    assert 0 <= int(s_c[0, 0].item()) < V  # global-RNG lane samples a token
-    assert torch.equal(s_c[1], s_d[1])  # seeded lane deterministic
-
-    # Reference parity of the plain (no -1) path is unchanged.
-    tv_e = TreeVerifier(R, B, V, device)
-    s_e, ns_e = sampled_verify(
-        tv_e, target, token_ids, parents, num_nodes, greedy=False, seeds=raw
-    )
-    for r in range(R):
-        out, nacc = tree_verify_reference(
-            target[r], token_ids[r], parents[r], greedy=False, seed=int(raw[r].item())
-        )
-        assert int(ns_e[r].item()) - 1 == nacc
-        assert s_e[r, : int(ns_e[r].item())].tolist() == out

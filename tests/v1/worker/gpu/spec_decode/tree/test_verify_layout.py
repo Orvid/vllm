@@ -14,9 +14,6 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.worker.gpu.spec_decode.tree.helpers import (
-    _prepare_tree_inputs_cpu,
-)
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import prepare_tree_inputs
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
@@ -38,7 +35,7 @@ def _fake_batch(
     trees: list[TreeDraft | None],
     last_sampled: int = 100,
     num_new_sampled_tokens: int = 1,
-    device: str = "cpu",
+    device: str = "cuda",
 ) -> dict[str, torch.Tensor]:
     """A realistic verify batch fragment: consecutive positions and logits rows
     as ``prepare_pos_seq_lens``/``combine_sampled_and_draft_tokens`` would leave
@@ -117,24 +114,12 @@ def _run(batch: dict[str, torch.Tensor]) -> None:
         if t is not None:
             tok[r, : widths[r]] = t.token_ids
             dep[r, : widths[r]] = t.depths
-    # The device rewrite runs the triton kernel; the CPU reference is the
-    # test helper (production has no CPU tree path).
-    call = _prepare_tree_inputs_cpu if device.type == "cpu" else prepare_tree_inputs
+    # The device rewrite runs the triton kernel; there is no CPU tree path.
+    call = prepare_tree_inputs
     kwargs: dict[str, object] = {
         "num_new_sampled_tokens": batch["num_new_sampled_tokens"],
+        "tree_batch": (tok, dep, torch.from_numpy(widths).to(device)),
     }
-    if device.type != "cpu":
-        # The device rewrite consumes the batched tree_batch; the CPU
-        # reference takes the per-request trees only.
-        kwargs["tree_batch"] = (tok, dep, torch.from_numpy(widths).to(device))
-    else:
-        # The CPU reference still mirrors the full old signature (including
-        # the logits_indices fill the device path no longer does).
-        kwargs.update(
-            cu_num_logits=batch["cu_num_logits"],
-            logits_indices=batch["logits_indices"],
-            trees=trees,
-        )
     call(
         batch["input_ids"],
         batch["positions"],
@@ -148,12 +133,10 @@ def _run(batch: dict[str, torch.Tensor]) -> None:
     )
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_tree_verify_layout_positions_slots_logits(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_tree_verify_layout_positions_slots_logits():
     C = 7
-    tree = _tree([1, 1, 2], [10, 11, 12], device)
+    tree = _tree([1, 1, 2], [10, 11, 12], "cuda")
     batch = _fake_batch(C, [tree])
     _run(batch)
 
@@ -164,12 +147,10 @@ def test_tree_verify_layout_positions_slots_logits(device):
     assert batch["logits_indices"].tolist() == [0, 1, 2, 3]
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_tree_requests_without_tree_are_untouched(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_tree_requests_without_tree_are_untouched():
     C = 3
-    tree = _tree([1, 2], [20, 21], device)
+    tree = _tree([1, 2], [20, 21], "cuda")
     batch = _fake_batch(C, [None, tree])
     _run(batch)
 
@@ -183,12 +164,10 @@ def test_tree_requests_without_tree_are_untouched(device):
     assert batch["logits_indices"].tolist() == [1, 2, 3]
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_tree_verify_layout_anchor_uses_last_sampled(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_tree_verify_layout_anchor_uses_last_sampled():
     C = 5
-    tree = _tree([1], [30], device)
+    tree = _tree([1], [30], "cuda")
     batch = _fake_batch(C, [tree], last_sampled=777)
     _run(batch)
 

@@ -88,27 +88,6 @@ def _tree_walk_kernel(
     tl.store(num_sampled_ptr + r, n_sampled)
 
 
-def _row_param(
-    value: float | int | torch.Tensor | None,
-    R: int,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor | None:
-    """Broadcast a scalar or per-request sampling parameter to an ``[R]`` row."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return torch.full((R,), float(value), dtype=dtype, device=device)
-    if value.dim() == 0:
-        return value.to(dtype=dtype, device=device).expand(R)
-    if value.dim() == 1:
-        if value.numel() == 1:
-            return torch.full((R,), float(value[0]), dtype=dtype, device=device)
-        assert value.numel() == R, f"per-request param {value.numel()} != {R}"
-        return value.to(dtype=dtype, device=device)
-    raise ValueError(f"cannot broadcast sampling param of shape {value.shape}")
-
-
 class TreeVerifier:
     """Vectorized tree-traversal verifier, a sibling of
     :class:`RejectionSampler` with the same output contract, used only when

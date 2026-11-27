@@ -18,9 +18,6 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.worker.gpu.spec_decode.tree.helpers import (
-    sampled_verify,
-)
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     tree_verify_reference,
 )
@@ -28,8 +25,6 @@ from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeBatch
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import (
     TreeVerifier,
 )
-
-_DEVICES = ["cpu", "cuda"]
 
 
 class _SamplingParams(TypedDict, total=False):
@@ -187,12 +182,11 @@ def _fake_tree_batch(entries, device):
     )
 
 
-@pytest.mark.parametrize("device", _DEVICES)
-def test_tree_verifier_matches_reference_greedy(device):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_tree_verifier_matches_reference_greedy():
     torch.manual_seed(0)
     num_reqs, B, vocab = 7, 8, 96
+    device = "cuda"
     token_ids, parents, num_nodes = _random_trees(num_reqs, B, vocab, seed=11)
     target_logits = torch.randn(num_reqs, 1 + B, vocab, device=device)
     token_ids = token_ids.to(device)
@@ -200,9 +194,9 @@ def test_tree_verifier_matches_reference_greedy(device):
     num_nodes = num_nodes.to(device)
 
     tv = TreeVerifier(num_reqs, B, vocab, device)
-    sampled, num_sampled = sampled_verify(
-        tv, target_logits, token_ids, parents, num_nodes, greedy=True
-    )
+    # Production path: draw every verify row (greedy = argmax), then walk.
+    row_tokens = torch.argmax(target_logits, dim=-1).to(torch.long)
+    sampled, num_sampled = tv.walk(row_tokens, token_ids, parents, num_nodes)
 
     out_lists, num_accepted = _reference_runs(
         target_logits, token_ids, parents, num_nodes, greedy=True
@@ -242,13 +236,12 @@ def test_builder_partial_tree_wide_buffer_verifies_losslessly():
 
         target_logits = torch.randn(1, 1 + B, vocab, device="cuda")
         tv = TreeVerifier(1, B, vocab, torch.device("cuda"))
-        sampled, num_sampled = sampled_verify(
-            tv,
-            target_logits,
+        row_tokens = torch.argmax(target_logits, dim=-1).to(torch.long)
+        sampled, num_sampled = tv.walk(
+            row_tokens,
             tree.token_ids[r : r + 1],
             tree.parents[r : r + 1],
             tree.num_nodes[r : r + 1],
-            greedy=True,
         )
         # Lossless: the reference on the live rows matches the tree verify.
         out_ref, nacc_ref = tree_verify_reference(
@@ -262,14 +255,13 @@ def test_builder_partial_tree_wide_buffer_verifies_losslessly():
         assert sampled[0, :n].tolist() == out_ref
 
 
-@pytest.mark.parametrize("device", _DEVICES)
-def test_tree_verifier_chain_equals_greedy_walk_t0(device):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_tree_verifier_chain_equals_greedy_walk_t0():
     """A chain-shaped tree (B=L, node i's parent is i-1) at T=0 reproduces the
     DFlash2 greedy-walk accepted sequence: walk positions, accept while the
     target argmax equals the drafted token, else emit the argmax and stop."""
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
     torch.manual_seed(3)
+    device = "cuda"
     num_reqs, B, vocab = 4, 7, 80
     # Chain draft tokens (distinct) in arena order, token of node i.
     chain_tokens = torch.randint(0, vocab, (num_reqs, B), device=device)
@@ -281,9 +273,8 @@ def test_tree_verifier_chain_equals_greedy_walk_t0(device):
     target_logits = torch.randn(num_reqs, 1 + B, vocab, device=device)
 
     tv = TreeVerifier(num_reqs, B, vocab, device)
-    sampled, num_sampled = sampled_verify(
-        tv, target_logits, token_ids, parents, num_nodes, greedy=True
-    )
+    row_tokens = torch.argmax(target_logits, dim=-1).to(torch.long)
+    sampled, num_sampled = tv.walk(row_tokens, token_ids, parents, num_nodes)
 
     for r in range(num_reqs):
         # DFlash2 greedy walk, re-derived without any tree machinery.
@@ -301,13 +292,12 @@ def test_tree_verifier_chain_equals_greedy_walk_t0(device):
         assert sampled[r, : len(expected)].tolist() == expected
 
 
-@pytest.mark.parametrize("device", _DEVICES)
-def test_tree_verifier_stops_and_masks_early_done_requests(device):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_tree_verifier_stops_and_masks_early_done_requests():
     """A request whose anchor draw matches no tree child emits exactly one
     token (the anchor row draw) and is masked out of every later depth, so
     num_sampled == 1 and only the anchor column of its sampled row is written."""
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    device = "cuda"
     # One request has an anchor whose argmax never matches any drafted token:
     # it emits exactly one token and num_sampled == 1.
     num_reqs, B, vocab = 2, 4, 32
@@ -327,9 +317,8 @@ def test_tree_verifier_stops_and_masks_early_done_requests(device):
     target_logits = torch.stack([logits0, logits1], dim=0)
 
     tv = TreeVerifier(num_reqs, B, vocab, device)
-    sampled, num_sampled = sampled_verify(
-        tv, target_logits, token_ids, parents, num_nodes, greedy=True
-    )
+    row_tokens = torch.argmax(target_logits, dim=-1).to(torch.long)
+    sampled, num_sampled = tv.walk(row_tokens, token_ids, parents, num_nodes)
     assert int(num_sampled[0].item()) == 1
     assert sampled[0, 0].item() == 7
     # Request 0 stops at depth 0: no later column of its row is written.

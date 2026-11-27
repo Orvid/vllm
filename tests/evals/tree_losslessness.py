@@ -38,8 +38,10 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.worker.gpu.spec_decode.tree.helpers import sampled_verify
-from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import _processed
+from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
+    _processed,
+    tree_verify_reference,
+)
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.tree.selection.df2t import TreeBuilder
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
@@ -202,17 +204,27 @@ def _decode(
             )
             ctx += num_sampled.to(torch.long)
         else:
-            sampled, num_sampled = sampled_verify(
-                verifier,
-                target,
-                token_ids,
-                parents,
-                num_nodes,
-                greedy=greedy,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-            )
+            # Minimal sequential reference: one request at a time, one draw
+            # per depth. Independent of the production walk by construction.
+            ref_rows: list[list[int]] = []
+            ref_ns: list[int] = []
+            for r in range(replicas):
+                out, nacc = tree_verify_reference(
+                    target[r],
+                    token_ids[r],
+                    parents[r],
+                    greedy=greedy,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                )
+                ref_rows.append(out)
+                ref_ns.append(nacc + 1)
+            width = max(ref_ns)
+            sampled = torch.zeros(replicas, width, dtype=torch.long, device=dev)
+            num_sampled = torch.tensor(ref_ns, dtype=torch.int32, device=dev)
+            for r, out in enumerate(ref_rows):
+                sampled[r, : len(out)] = torch.tensor(out, dtype=torch.long, device=dev)
         active = pos < num_sampled.to(torch.long)[:, None]
         em = sampled[active]
         ra = rr[active]

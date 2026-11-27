@@ -220,6 +220,11 @@ class TreeWidthController:
     def add_request(self, slot: int) -> None:
         self.first_built_step[slot] = -1
 
+    def _is_controller_rank(self) -> bool:
+        """Whether this rank runs the width controller: TP rank 0 decides,
+        so the other ranks' calibration, curves and timings are never read."""
+        return self._tp_size <= 1 or get_tp_group().rank_in_group == 0
+
     def observe(
         self,
         idx_mapping: torch.Tensor,
@@ -228,6 +233,8 @@ class TreeWidthController:
     ) -> None:
         """Fold this step's walk into the calibration (before the next build
         overwrites the verified trees' path masses)."""
+        if not self._is_controller_rank():
+            return
         num_reqs = idx_mapping.shape[0]
         if num_reqs == 0:
             return
@@ -262,6 +269,8 @@ class TreeWidthController:
         """Keep this step's node path masses and depths (``[R, B]`` each) and
         publish the requests' expected acceptance curves to the host
         (asynchronously)."""
+        if not self._is_controller_rank():
+            return
         num_reqs = idx_mapping.shape[0]
         self._step += 1
         if num_reqs == 0:

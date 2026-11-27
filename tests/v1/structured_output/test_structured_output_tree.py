@@ -34,7 +34,6 @@ from vllm.config import (
 from vllm.config.model import ModelConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.outputs import StashedTree
 from vllm.v1.request import Request
 from vllm.v1.structured_output import (
     StructuredOutputManager,
@@ -83,13 +82,6 @@ def _make_tree(letters) -> _Tree:
     )
 
 
-def _stashed(tree: _Tree) -> StashedTree:
-    return StashedTree(
-        token_ids=list(tree.token_ids),
-        parents=list(tree.parents),
-    )
-
-
 def _wait_for_grammar(request: Request) -> None:
     structured_req = request.structured_output_request
     assert structured_req is not None
@@ -128,7 +120,7 @@ def _reference_rows(manager, request, tree: _Tree) -> list[torch.Tensor]:
     grammar = structured_req.grammar
     assert isinstance(grammar, StructuredOutputGrammar)
     nwords = (grammar.vocab_size + 31) // 32
-    stashed = _stashed(tree)
+    stashed = tree
     chains = _tree_node_chains(list(stashed.parents), list(stashed.token_ids))
     rows = []
 
@@ -210,7 +202,7 @@ def test_tree_node_chains(tokenizer, letters):
     """The accepted-chain helper must reproduce each node's depth-order path
     (ancestors + itself), independent of the arena order of its siblings."""
     tree = _make_tree(letters)
-    stashed = _stashed(tree)
+    stashed = tree
     chains = _tree_node_chains(list(stashed.parents), list(stashed.token_ids))
     assert chains == [
         [letters["a"]],
@@ -241,7 +233,7 @@ def test_tree_grammar_bitmask_uses_accepted_chain(tokenizer, letters):
     manager = StructuredOutputManager(vllm_config)
     request = _init_request(manager, tokenizer, "tree-flow")
     tree = _make_tree(letters)
-    stashed = _stashed(tree)
+    stashed = tree
     refs = _reference_rows(manager, request, tree)
     bitmask = manager.grammar_bitmask(
         requests={request.request_id: request},
@@ -298,7 +290,7 @@ def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(tokenizer, letters)
     )
     manager = StructuredOutputManager(vllm_config)
     request = _init_request(manager, tokenizer, "tree-invalid")
-    stashed = _stashed(tree)
+    stashed = tree
     refs = _reference_rows(manager, request, tree)
     bitmask = manager.grammar_bitmask(
         requests={request.request_id: request},

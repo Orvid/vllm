@@ -22,7 +22,6 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.worker.gpu.spec_decode.tree.helpers import sampled_verify
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
 from vllm.v1.worker.gpu.spec_decode.tree.verification import tree_logprobs
@@ -42,17 +41,16 @@ def _chain_tree(
     return token_ids, parents, num_nodes
 
 
-@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_tree_logprobs_matches_reference(device):
+def test_tree_logprobs_matches_reference():
+    device = "cuda"
     R, B, V = 3, 6, 32
     g = torch.Generator(device=device).manual_seed(3)
     target_logits = torch.randn(R, 1 + B, V, generator=g, device=device) * 0.9
     token_ids, parents, num_nodes = _chain_tree(R, B, device)
     verifier = TreeVerifier(R, B, V, device)
-    sampled, num_sampled = sampled_verify(
-        verifier, target_logits, token_ids, parents, num_nodes, greedy=True
-    )
+    row_tokens = torch.argmax(target_logits, dim=-1).to(torch.long)
+    sampled, num_sampled = verifier.walk(row_tokens, token_ids, parents, num_nodes)
     acc = verifier.accepted_arenas
 
     processed = target_logits.reshape(-1, V).clone()
@@ -106,16 +104,15 @@ def test_tree_logprobs_matches_reference(device):
     )
 
 
-@pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_tree_logprobs_none_when_unrequested(device):
+def test_tree_logprobs_none_when_unrequested():
+    device = "cuda"
     R, B, V = 2, 4, 16
     target_logits = torch.randn(R, 1 + B, V, device=device)
     token_ids, parents, num_nodes = _chain_tree(R, B, device)
     verifier = TreeVerifier(R, B, V, device)
-    sampled, num_sampled = sampled_verify(
-        verifier, target_logits, token_ids, parents, num_nodes, greedy=True
-    )
+    row_tokens = torch.argmax(target_logits, dim=-1).to(torch.long)
+    sampled, num_sampled = verifier.walk(row_tokens, token_ids, parents, num_nodes)
     processed = target_logits.reshape(-1, V)
     acc = verifier.accepted_arenas
     cu_np = np.cumsum([0] + [1 + B] * R)

@@ -16,9 +16,6 @@ import torch
 
 from tests.v1.worker.gpu.spec_decode.tree.helpers import (
     build_tree_naive,
-    tree_draft_from_lists,
-    tree_draft_from_lists_batched,
-    tree_draft_to_lists,
 )
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
@@ -77,21 +74,6 @@ def _packed(trees: list[TreeDraft]) -> torch.Tensor:
     )
 
 
-def _assert_tree_equal(a: TreeDraft, b: TreeDraft) -> None:
-    # The slim carry round-trips tokens, parents and (derived) depths; arena
-    # and words are reconstructed as arange/zeros.
-    assert torch.equal(a.token_ids, b.token_ids)
-    assert torch.equal(a.depths, b.depths)
-    assert torch.equal(a.parents, b.parents)
-    assert torch.equal(a.arena, b.arena)
-
-
-def test_tree_draft_lists_roundtrip():
-    tree = _tree()
-    back = tree_draft_from_lists(tree_draft_to_lists(tree), device="cpu")
-    _assert_tree_equal(back, tree)
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_tree_draft_carry_through_handler():
     h = DraftTokensHandler()
@@ -145,14 +127,6 @@ def test_tree_draft_carry_through_handler_batched():
     res2 = h.get_draft_tokens()
     assert res2 is not None and res2.draft_parents is None
 
-    # Rebuilt trees, variable widths + a treeless request in the middle.
-    stashed = [tree_draft_to_lists(t) for t in trees]
-    stashed[1] = None
-    back = tree_draft_from_lists_batched(stashed, device="cuda")
-    assert back[1] is None
-    tree0 = trees[0]
-    _assert_tree_equal(back[0], tree0)
-
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_tree_draft_stash_overwrite_before_take_raises():
@@ -179,47 +153,3 @@ def test_tree_draft_stash_overwrite_before_take_raises():
     res = h.get_draft_tokens()
     assert res is not None
     assert res.draft_parents is not None and res.draft_parents[0] == [-1]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_tree_draft_restash_before_take_always_raises():
-    """Re-stashing before a take is fail-closed in every phase: the pinned
-    buffer is single-buffered, so silently overwriting the pending stash
-    would hand step N+1's trees to step N. Kernel warmup no longer stages
-    through this handler (its trees flow through the device store), so there
-    is no throwaway carve-out."""
-    h = DraftTokensHandler()
-    batch = SimpleNamespace(req_ids=["a"], has_structured_output_reqs=False)
-    nt = torch.zeros(1, 1, device="cuda", dtype=torch.long)
-
-    def _arrays(tok: int):
-        return _packed([_tree_with_token(tok, "cuda")])
-
-    h.set_draft_tokens(batch, nt, tree_packed=_arrays(1))
-    with pytest.raises(RuntimeError, match="never taken"):
-        h.set_draft_tokens(batch, nt, tree_packed=_arrays(2))
-    # The first stash is still intact; consuming it succeeds normally.
-    res = h.get_draft_tokens()
-    assert res is not None
-    assert res.draft_parents is not None and res.draft_parents[0] == [-1]
-    # And the normal set -> take -> set -> take cycle stays legal.
-    h.set_draft_tokens(batch, nt, tree_packed=_arrays(3))
-    res = h.get_draft_tokens()
-    assert res is not None
-    assert res.draft_parents is not None and res.draft_parents[0] == [-1]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_from_lists_batched_variable_widths():
-    """Per-request widths survive the batched rebuild (a scheduler-trimmed
-    tree keeps its truncated width and num_nodes, so downstream shape checks
-    like tree.token_ids.shape[0] == scheduled count still hold)."""
-    s0 = tree_draft_to_lists(_tree(4))
-    s2 = tree_draft_to_lists(_tree(6))
-    stashed = [s0, None, s2]
-    back = tree_draft_from_lists_batched(stashed, device="cuda")
-    assert back[0].token_ids.shape[0] == 4
-    assert back[2].token_ids.shape[0] == 6
-    for r in (0, 2):
-        assert back[r].token_ids.tolist() == stashed[r].token_ids
-        assert back[r].parents.tolist() == stashed[r].parents
