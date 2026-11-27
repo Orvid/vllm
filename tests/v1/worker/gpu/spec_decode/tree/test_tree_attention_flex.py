@@ -20,7 +20,8 @@ The `qwen3_config_path` fixture (see conftest.py) provides a locally-written
 Qwen3 config directory so no HuggingFace access ever happens.
 """
 
-import pytest
+import types
+
 import torch
 
 from tests.v1.attention.test_attention_backends import (
@@ -36,48 +37,11 @@ from tests.v1.attention.utils import (
 from vllm.config import set_current_vllm_config
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.flex_attention import (
-    BlockSparsityHint,
     FlexAttentionImpl,
-    FlexAttentionMetadata,
     FlexAttentionMetadataBuilder,
     build_flex_tree_mask,
 )
 from vllm.v1.kv_cache_interface import KVCacheLayout
-
-
-def attach_tree_flex_mask(
-    metadata: FlexAttentionMetadata,
-    num_reqs: int,
-    C_per_req,
-    words,
-    B: int,
-    window: int | None = None,
-    depths=None,
-    mask_mod=None,
-    hint: BlockSparsityHint | None = None,
-) -> None:
-    """Attach the tree mask to a built ``FlexAttentionMetadata`` (the test
-    path: the production flex builder attaches it in ``build`` itself)."""
-    if mask_mod is None or hint is None:
-        mask_mod, hint = build_flex_tree_mask(
-            num_reqs,
-            C_per_req,
-            words,
-            B,
-            metadata.doc_ids,
-            window=window,
-            depths=depths,
-        )
-    metadata.logical_mask_mod = mask_mod
-    metadata.block_sparsity_hint = hint
-    if window is not None:
-        # The tree mask carries the (positional) window itself.
-        metadata.sliding_window = None
-    metadata.mask_mod = metadata.get_mask_mod()
-    if metadata.direct_build:
-        metadata.block_mask = metadata._build_block_mask_direct()
-    else:
-        metadata.block_mask = metadata.build_block_mask()
 
 
 def _manual_matrix(C: int, words: list[int], B: int) -> torch.Tensor:
@@ -392,12 +356,14 @@ def test_flex_tree_mask_hint_never_prunes_visible_blocks():
                 )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_flex_tree_mask_gates_attention(qwen3_config_path):
-    """The tree mask actually gates a packed FlexAttention forward: attaching it
-    to the Flex metadata and running the impl matches a reference attention
-    computed with the same mask, so sibling nodes do not leak and ancestors
-    stay visible."""
+    """The tree mask actually gates a packed FlexAttention forward through the
+    production builder path (``FlexAttentionMetadataBuilder.build`` with
+    ``common.tree_verify``), not a test-side attach: the result matches SDPA
+    over the tree mask, so sibling nodes do not leak and ancestors stay
+    visible."""
+    from vllm.v1.attention.ops.tree_context import TreeVerifyContext
+
     device = torch.device("cuda")
     vllm_config = create_vllm_config(
         model_name=qwen3_config_path,
@@ -406,6 +372,17 @@ def test_flex_tree_mask_gates_attention(qwen3_config_path):
         num_gpu_blocks=1024,
         max_num_seqs=8,
         max_num_batched_tokens=256,
+    )
+    # The flex builder attaches tree masks only under tree verification.
+    vllm_config.speculative_config = types.SimpleNamespace(
+        method="dflash",
+        use_tree=lambda: True,
+        num_draft_rows_per_req=8,
+        max_tree_budget=16,
+        num_speculative_tokens=5,
+        enable_adaptive_verification=False,
+        parallel_drafting=False,
+        draft_sample_method="probabilistic",
     )
     head_size = vllm_config.model_config.get_head_size()
     num_heads = vllm_config.model_config.get_num_attention_heads(
@@ -420,7 +397,6 @@ def test_flex_tree_mask_gates_attention(qwen3_config_path):
     num_reqs = len(specs)
     query_lens = [b + 1 for _, _, b in specs]
     seq_lens = [c + 1 + b for c, _, b in specs]
-    max_b = max(b for _, _, b in specs)
 
     batch_spec = BatchSpec(seq_lens=seq_lens, query_lens=query_lens, name="df2t_tree")
     common = create_common_attn_metadata(
@@ -482,11 +458,40 @@ def test_flex_tree_mask_gates_attention(qwen3_config_path):
     value = torch.cat(v_rows, dim=0)
     sdpa_output = torch.cat(sdpa_rows, dim=0)
 
-    # df2t per-request SoA inputs for the tree mask.
-    c_per_req = torch.tensor([c for c, _, _ in specs], dtype=torch.long, device=device)
-    words = torch.zeros(num_reqs, max_b, dtype=torch.long, device=device)
-    for r, (_, w, _) in enumerate(specs):
-        words[r, : len(w)] = torch.tensor(w, dtype=torch.long, device=device)
+    # The same trees as a TreeVerifyContext: the ancestor words encode each
+    # node's parent as the highest other set bit below it.
+    parents_per_req: list[list[int]] = []
+    positions: list[torch.Tensor] = []
+    for c, w, _ in specs:
+        pr = []
+        depths = []
+        for j, word in enumerate(w):
+            if j == 0:
+                pr.append(-1)
+                depths.append(1)
+            else:
+                parent = (word & ((1 << j) - 1)).bit_length() - 1
+                pr.append(parent)
+                depths.append(depths[parent] + 1)
+        parents_per_req.append(pr)
+        pos = torch.full((len(w) + 1,), c, dtype=torch.int64)
+        for j, d in enumerate(depths):
+            pos[1 + j] = c + d
+        positions.append(pos)
+
+    max_w = max(len(p) for p in parents_per_req)
+    widths = torch.tensor(
+        [len(p) for p in parents_per_req], dtype=torch.int64, device=device
+    )
+    parents_t = torch.full((num_reqs, max_w), -1, dtype=torch.int64, device=device)
+    for r, pr in enumerate(parents_per_req):
+        parents_t[r, : len(pr)] = torch.tensor(pr, dtype=torch.int64, device=device)
+    ctx = TreeVerifyContext(
+        int(common.query_start_loc[-1]) + 8, num_reqs, max_depth=8, device=device
+    )
+    ctx.fill(common.query_start_loc, num_reqs, parents_t, widths, widths.cpu().numpy())
+    common.tree_verify = ctx
+    common.positions = torch.cat(positions).to(device)
 
     kv_spec = create_standard_kv_cache_spec(vllm_config)
     with set_current_vllm_config(vllm_config):
@@ -494,7 +499,6 @@ def test_flex_tree_mask_gates_attention(qwen3_config_path):
             kv_spec, ["placeholder"], vllm_config, device
         )
         attn_metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
-        attach_tree_flex_mask(attn_metadata, num_reqs, c_per_req, words, max_b)
 
         impl = FlexAttentionImpl(
             num_heads=num_heads,

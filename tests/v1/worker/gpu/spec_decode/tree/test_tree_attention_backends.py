@@ -143,6 +143,11 @@ def _verify_trees(
     )
     assert torch.equal(common.query_start_loc, batch.query_start_loc)
     common.tree_verify = batch.ctx
+    # Per-row positions (anchor at C, nodes at C + depth), as serving always
+    # provides; the flex builder derives each request's anchor length from them.
+    common.positions = torch.cat(
+        [p[r.context : r.context + r.rows] for p, r in zip(batch.positions, reqs)]
+    ).to(DEVICE)
 
     gen = torch.Generator(device=DEVICE).manual_seed(0)
     ks = [
