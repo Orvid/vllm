@@ -26,8 +26,6 @@ from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
 from vllm.v1.worker.gpu.spec_decode.tree.verification import tree_logprobs
 
-_DEVICES = ["cuda"]
-
 
 def _chain_tree(
     R: int, B: int, device

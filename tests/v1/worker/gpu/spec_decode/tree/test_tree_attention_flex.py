@@ -22,6 +22,7 @@ Qwen3 config directory so no HuggingFace access ever happens.
 
 import types
 
+import pytest
 import torch
 
 from tests.v1.attention.test_attention_backends import (
@@ -356,6 +357,7 @@ def test_flex_tree_mask_hint_never_prunes_visible_blocks():
                 )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_flex_tree_mask_gates_attention(qwen3_config_path):
     """The tree mask actually gates a packed FlexAttention forward through the
     production builder path (``FlexAttentionMetadataBuilder.build`` with

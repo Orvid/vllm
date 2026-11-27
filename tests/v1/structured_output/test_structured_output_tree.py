@@ -119,9 +119,8 @@ def _reference_rows(manager, request, tree: _Tree) -> list[torch.Tensor]:
     assert structured_req is not None
     grammar = structured_req.grammar
     assert isinstance(grammar, StructuredOutputGrammar)
-    nwords = (grammar.vocab_size + 31) // 32
-    stashed = tree
-    chains = _tree_node_chains(list(stashed.parents), list(stashed.token_ids))
+    nwords = (getattr(grammar, "vocab_size") + 31) // 32
+    chains = _tree_node_chains(list(tree.parents), list(tree.token_ids))
     rows = []
 
     def fill(apply: bool) -> torch.Tensor:
@@ -202,8 +201,7 @@ def test_tree_node_chains(tokenizer, letters):
     """The accepted-chain helper must reproduce each node's depth-order path
     (ancestors + itself), independent of the arena order of its siblings."""
     tree = _make_tree(letters)
-    stashed = tree
-    chains = _tree_node_chains(list(stashed.parents), list(stashed.token_ids))
+    chains = _tree_node_chains(list(tree.parents), list(tree.token_ids))
     assert chains == [
         [letters["a"]],
         [letters["1"]],
@@ -233,13 +231,12 @@ def test_tree_grammar_bitmask_uses_accepted_chain(tokenizer, letters):
     manager = StructuredOutputManager(vllm_config)
     request = _init_request(manager, tokenizer, "tree-flow")
     tree = _make_tree(letters)
-    stashed = tree
     refs = _reference_rows(manager, request, tree)
     bitmask = manager.grammar_bitmask(
         requests={request.request_id: request},
         structured_output_request_ids=[request.request_id],
-        scheduled_spec_decode_tokens={request.request_id: list(stashed.token_ids)},
-        scheduled_spec_parents={request.request_id: list(stashed.parents)},
+        scheduled_spec_decode_tokens={request.request_id: list(tree.token_ids)},
+        scheduled_spec_parents={request.request_id: list(tree.parents)},
     )
     assert bitmask is not None
     assert bitmask.shape[0] == 5
@@ -290,13 +287,12 @@ def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(tokenizer, letters)
     )
     manager = StructuredOutputManager(vllm_config)
     request = _init_request(manager, tokenizer, "tree-invalid")
-    stashed = tree
     refs = _reference_rows(manager, request, tree)
     bitmask = manager.grammar_bitmask(
         requests={request.request_id: request},
         structured_output_request_ids=[request.request_id],
-        scheduled_spec_decode_tokens={request.request_id: list(stashed.token_ids)},
-        scheduled_spec_parents={request.request_id: list(stashed.parents)},
+        scheduled_spec_decode_tokens={request.request_id: list(tree.token_ids)},
+        scheduled_spec_parents={request.request_id: list(tree.parents)},
     )
     assert bitmask is not None
     assert bitmask.shape[0] == 3

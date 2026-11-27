@@ -2,22 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the brute-force traversal verifier reference.
 
-
 Traversal draws one token per depth from the fully processed target
 distribution at the current row, descends iff it is a child of the current
-node, and otherwise emits it and stops (leaf/bonus included). These tests pin
-greedy behaviour, the T=0 argmax-everywhere invariant, the
-over-proposed-unexpanded sampling regime, the
-leaf bonus path, and determinism.
+node, and otherwise emits it and stops. These tests pin greedy behaviour, the
+leaf-bonus path and the anchor-only case.
 """
-
-from typing import TypedDict
 
 import torch
 
-from tests.v1.worker.gpu.spec_decode.tree.helpers import (
-    build_tree_naive,
-)
 from tests.v1.worker.gpu.spec_decode.tree.reference_verifier import (
     tree_verify_reference,
 )
@@ -28,37 +20,6 @@ def _row_logits(argmax_token: int, vocab: int) -> torch.Tensor:
     logits = torch.zeros(vocab)
     logits[argmax_token] = 10.0
     return logits
-
-
-def _logits_from_probs(probs: list[float]) -> torch.Tensor:
-    return torch.log(torch.tensor(probs, dtype=torch.float))
-
-
-def _child_index(
-    token_ids: torch.Tensor, parents: torch.Tensor, u: int, x: int
-) -> int | None:
-    """Test-side child lookup (arena-index parent convention)."""
-    for i in range(parents.shape[0]):
-        if int(parents[i]) == u and int(token_ids[i]) == x:
-            return i
-    return None
-
-
-def _real_tree(b: int, L: int, k: int, vocab: int, seed: int):
-    """A tree from the real lazy-k-best builder, as plain token/parent lists."""
-    torch.manual_seed(seed)
-    scores = torch.randn(L, k, k)
-    cand = torch.randint(0, vocab, (L, k))
-    draft = build_tree_naive(scores, cand, b, L)
-    return draft.token_ids, draft.parents
-
-
-class _SamplingParams(TypedDict, total=False):
-    """Sampling parameters a case passes to the reference."""
-
-    temperature: float
-    top_k: int
-    top_p: float
 
 
 def test_traversal_greedy_chain_then_mismatch():

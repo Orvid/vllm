@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Test-only tree machinery moved out of production modules.
-
-These reference implementations and builders exist to pin the production
-paths; nothing here is reachable from serving code.
+"""Shared test machinery for the tree verification suites: the naive tree
+builder reference plus the fake manager, slot-layer and block-table helpers.
 """
 
 import heapq
+from types import SimpleNamespace
 
 import torch
 
@@ -186,8 +185,6 @@ def make_manager(
     they drive (sampler, KV views, block tables, request states, verifier,
     compactor) and leave the rest at constructor defaults.
     """
-    from types import SimpleNamespace
-
     from vllm.v1.worker.gpu.spec_decode.tree.verification import (
         TreeVerificationManager,
     )
@@ -212,7 +209,6 @@ def make_manager(
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
         cache_config=SimpleNamespace(),
     )
-    mgr.speculative_config = None
     for key, value in overrides.items():
         setattr(mgr, key, value)
     return mgr

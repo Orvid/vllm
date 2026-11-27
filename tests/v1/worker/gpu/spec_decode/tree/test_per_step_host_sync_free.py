@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fail-closed regression: the tree verify per-step verify path must be host-sync-free.
 
-M1's per-step cost decomposition is only trustworthy if verifying a tree (the
+Per-step cost measurements are only trustworthy if verifying a tree (the
 worker's per-step verify path: rebuilding the tree avoidably H2D, laying out the
 verify block, running the tree verifier and routing the accepted KV through the
 compactor) never forces a device->host scalar round-trip. Those round-trips

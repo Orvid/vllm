@@ -115,7 +115,7 @@ def _trees_batch(trees, R):
     return SimpleNamespace(widths=widths, depths=torch.stack(rows))
 
 
-def _old_compact_reference(
+def _compact_reference(
     views_by_name,
     group_specs,
     block_size,
@@ -197,7 +197,7 @@ def test_batched_compaction_matches_reference_bit_identical():
         _seed_kv(views, group_specs, block_size, num_slots)
         torch.accelerator.synchronize()
         initial = buf.clone()
-        _old_compact_reference(
+        _compact_reference(
             views,
             group_specs,
             block_size,
@@ -321,7 +321,7 @@ def test_batched_compaction_kernel_blocks_smaller_than_group_blocks():
         _seed_kv(views, group_specs, kernel_block, num_slots)
         torch.accelerator.synchronize()
         initial = buf.clone()
-        _old_compact_reference(
+        _compact_reference(
             views,
             group_specs,
             kernel_block,
@@ -483,7 +483,7 @@ def test_batched_compaction_multi_slab_aliasing_at_boundary():
     _seed_kv(views, group_specs, block_size, num_slots)
     torch.accelerator.synchronize()
     initial = buf.clone()
-    _old_compact_reference(
+    _compact_reference(
         views,
         group_specs,
         block_size,
@@ -574,7 +574,7 @@ def test_batched_compaction_multi_slab_random_stress():
         )
         torch.accelerator.synchronize()
         initial = buf.clone()
-        _old_compact_reference(
+        _compact_reference(
             views,
             group_specs,
             block_size,
@@ -735,7 +735,7 @@ def test_compaction_storage_carving_bit_identical():
     _seed_kv(views, group_specs, block_size, num_slots)
     torch.accelerator.synchronize()
     initial = buf.clone()
-    _old_compact_reference(
+    _compact_reference(
         views,
         group_specs,
         block_size,
@@ -859,7 +859,7 @@ def test_batched_compaction_chain_width_vs_arena_span():
     _seed_kv(views, group_specs, block_size, num_slots)
     torch.accelerator.synchronize()
     initial = buf.clone()
-    _old_compact_reference(
+    _compact_reference(
         views,
         group_specs,
         block_size,

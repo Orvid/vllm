@@ -366,11 +366,10 @@ def test_chain_config_builds_the_plain_drafter() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_generate_draft_budget_below_num_spec_degrades_not_crashes() -> None:
     """A tree_budget x tree_s below num_speculative_tokens must
-    hit the §3.4 degradation order (below L, shorten to a chain of
-    ``nodes_max``), not slice ``tree.token_ids`` past its ``nodes_max``-wide
-    buffer. With tree_budget=16, tree_s=0.5 -> nodes_max=8 < num_spec=15, the
-    build writes an 8-wide chain and the draft carry pads it to the tree-budget
-    width."""
+    degrade by shortening the tree to a chain of ``nodes_max``, not slice
+    ``tree.token_ids`` past its ``nodes_max``-wide buffer. With tree_budget=16,
+    tree_s=0.5 -> nodes_max=8 < num_spec=15, the build writes an 8-wide chain
+    and the draft carry pads it to the tree-budget width."""
     from vllm.v1.worker.gpu.spec_decode.tree.speculator import TreeSpeculatorMixin
 
     torch.manual_seed(0)

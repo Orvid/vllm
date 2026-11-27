@@ -259,3 +259,29 @@ def test_tp_select_broadcasts_on_early_returns(monkeypatch, slots):
     assert ctl.select(np.array(slots, dtype=np.int64)) == 4
     assert len(calls) == 1
     assert calls[0][1] == 0
+
+
+def test_non_controller_ranks_do_not_observe(monkeypatch):
+    """Only the deciding rank folds walk results into the calibration or
+    publishes curves; the other ranks' controller state stays untouched."""
+    _fake_tp(monkeypatch, rank=1)
+    ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE, tp_size=2)
+    ctl.set_cost_table(build_width_cost_table({(2, 1): 1.0}, [2, 4], 4))
+    step_before = ctl._step
+
+    ctl.observe(
+        torch.tensor([0], dtype=torch.int32, device=DEVICE),
+        torch.full((1,), 4, dtype=torch.int64, device=DEVICE),
+        torch.full((1, 5), -1, dtype=torch.int64, device=DEVICE),
+    )
+    assert ctl._observed == 0
+    assert ctl._step == step_before
+
+    ctl.record_trees(
+        torch.tensor([0], dtype=torch.int32, device=DEVICE),
+        np.array([0]),
+        torch.tensor([[0.0, -0.1, -2.0, -2.1]], dtype=torch.float32, device=DEVICE),
+        torch.tensor([[1, 2, 1, 2]], dtype=torch.int64, device=DEVICE),
+    )
+    assert ctl._step == step_before
+    assert ctl._ring_step == [-1] * 4

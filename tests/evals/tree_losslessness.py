@@ -145,6 +145,7 @@ def _decode(
     replicas: int,
     seed: int,
     prod_ss: "SamplingStates | None" = None,
+    production: bool = False,
 ) -> tuple[torch.Tensor, int]:
     """Batched tree decode loop; returns the (anchor, emitted) count matrix and
     the count of any emitted token that deviates from the target argmax.
@@ -154,10 +155,12 @@ def _decode(
     apply_top_k_top_p on a per-request SamplingStates), one token is drawn
     per row with the production Gumbel sampler keyed by (request seed, row
     position), and ``TreeVerifier.walk`` traverses the trees — the exact
-    architecture production serving uses — instead of the
-    verifier's reference-convention ``_processed`` and per-round draws. Row
-    positions follow serving: anchor at ``C``, node at ``C + depth``, and
-    ``C`` advances by the emitted token count each step.
+    architecture production serving uses. With ``production`` set on a greedy
+    run, every row is drawn with the target argmax and the same ``walk``
+    traverses (the T=0 serving path). The reference loop remains for the raw
+    (non-production) sampling gate, where the total-count ratio check needs an
+    independent traversal. Row positions follow serving: anchor at ``C``, node
+    at ``C + depth``, and ``C`` advances by the emitted token count each step.
     """
     dev = p_logits.device
     g = torch.Generator().manual_seed(seed)
@@ -203,6 +206,14 @@ def _decode(
                 row_tokens, token_ids, parents, num_nodes
             )
             ctx += num_sampled.to(torch.long)
+        elif production and greedy:
+            # T=0 serving path: every verify row is drawn with the target
+            # argmax (temperature 1, no truncation) and the walk traverses.
+            row_tokens = target.argmax(dim=-1).to(torch.long)
+            sampled, num_sampled = verifier.walk(
+                row_tokens, token_ids, parents, num_nodes
+            )
+            ctx += num_sampled.to(torch.long)
         else:
             # Minimal sequential reference: one request at a time, one draw
             # per depth. Independent of the production walk by construction.
@@ -220,8 +231,8 @@ def _decode(
                 )
                 ref_rows.append(out)
                 ref_ns.append(nacc + 1)
-            width = max(ref_ns)
-            sampled = torch.zeros(replicas, width, dtype=torch.long, device=dev)
+            # Same result shape as the walk: one column per verify row.
+            sampled = torch.zeros(replicas, builder.B + 1, dtype=torch.long, device=dev)
             num_sampled = torch.tensor(ref_ns, dtype=torch.int32, device=dev)
             for r, out in enumerate(ref_rows):
                 sampled[r, : len(out)] = torch.tensor(out, dtype=torch.long, device=dev)
@@ -331,7 +342,8 @@ def _run_gates(**knobs: int | float) -> dict[str, float]:
             steps=steps,
             replicas=r,
             seed=vocab + (0 if greedy else 1),
-            prod_ss=prod_ss if production else None,
+            prod_ss=prod_ss if (production and not greedy) else None,
+            production=production,
         )
         # T=0 is deterministic (one-hot target), so even the ~R/12 samples a
         # greedy-unreachable context gets are conclusive; the sampling gate
@@ -342,7 +354,7 @@ def _run_gates(**knobs: int | float) -> dict[str, float]:
         total = int(counts.sum().item())
         return mean_kl, float(bad), total, covered
 
-    kl_t0, bad_t0, total_t0, covered_t0 = gate(True, 1.0, None, None, False)
+    kl_t0, bad_t0, total_t0, covered_t0 = gate(True, 1.0, None, None, True)
     kl_raw, bad_raw, total_raw, covered_raw = gate(False, 0.9, 8, 0.95, False)
     kl_tgt, bad_tgt, total_tgt, covered_tgt = gate(False, 0.9, 8, 0.95, True)
     return {

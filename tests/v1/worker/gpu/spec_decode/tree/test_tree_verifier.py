@@ -12,8 +12,6 @@ contract matches the rejection samplers: ``sampled [num_reqs, 1 + B]`` and
 ``num_sampled [num_reqs]`` (per-request accepted-emitted length).
 """
 
-from typing import TypedDict
-
 import numpy as np
 import pytest
 import torch
@@ -30,14 +28,6 @@ from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeBatch
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import (
     TreeVerifier,
 )
-
-
-class _SamplingParams(TypedDict, total=False):
-    """Sampling parameters a case passes to the verifier / reference."""
-
-    temperature: float
-    top_k: int
-    top_p: float
 
 
 def _compute_tree_depths(parents: torch.Tensor) -> torch.Tensor:
