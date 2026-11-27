@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tree-aware structured-output grammar tests for tree verification (WS-B-2).
+"""Tree-aware structured-output grammar tests for tree verification.
 
 ``structured_output_manager`` advanced the grammar state along the ARENA-ORDERED
 draft tokens as if they were a linear chain. Under a tree that is wrong:
@@ -39,7 +39,7 @@ from vllm.v1.structured_output import (
     StructuredOutputManager,
     _tree_node_chains,
 )
-from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
+from vllm.v1.structured_output.backend_xgrammar import XgrammarGrammar
 
 TOKENIZER = "Qwen/Qwen3-0.6B"
 REGEX = "[a-z]*[0-9]+"
@@ -118,8 +118,10 @@ def _reference_rows(manager, request, tree: _Tree) -> list[torch.Tensor]:
     structured_req = request.structured_output_request
     assert structured_req is not None
     grammar = structured_req.grammar
-    assert isinstance(grammar, StructuredOutputGrammar)
-    nwords = (getattr(grammar, "vocab_size") + 31) // 32
+    # Every request in this suite forces the xgrammar backend, whose grammar
+    # carries the vocab size the reference masks are sized from.
+    assert isinstance(grammar, XgrammarGrammar)
+    nwords = (grammar.vocab_size + 31) // 32
     chains = _tree_node_chains(list(tree.parents), list(tree.token_ids))
     rows = []
 

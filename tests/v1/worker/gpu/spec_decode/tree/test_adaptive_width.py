@@ -284,4 +284,4 @@ def test_non_controller_ranks_do_not_observe(monkeypatch):
         torch.tensor([[1, 2, 1, 2]], dtype=torch.int64, device=DEVICE),
     )
     assert ctl._step == step_before
-    assert ctl._ring_step == [-1] * 4
+    assert ctl._ring_step == [-1] * len(ctl._ring_step)
