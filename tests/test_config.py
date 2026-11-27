@@ -1351,8 +1351,7 @@ def test_tree_forces_v2_model_runner(monkeypatch):
     """Tree verification (like dflash/dspark) runs only on the V2 GPU model
     runner.
 
-    Tree verification force-enables parallel drafting, so without the V2
-    parallel-drafting exemption the config would be flagged V2-unsupported and
+    Without the V2 exemption the config would be flagged V2-unsupported and
     fall back to the V1 runner, which cannot run tree verification. The V1
     runner must instead reject it outright.
     """

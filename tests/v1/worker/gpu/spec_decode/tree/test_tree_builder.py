@@ -16,6 +16,8 @@ from tests.v1.worker.gpu.spec_decode.tree.helpers import (
 )
 from vllm.v1.worker.gpu.spec_decode.tree.selection.df2t import TreeBuilder
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
 
 def _raw_inputs(R, L, K, B, seed):
     """Raw unsorted successor rows with a distinct ordering per predecessor.
@@ -45,7 +47,6 @@ def _assert_matches(out, scores, cand, B, L):
         assert torch.equal(out.words[r, :n].cpu(), ref.words)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_builder_matches_naive_in_bulk():
     R, L, K, B = 8, 8, 8, 12
     scores, cand = _raw_inputs(R, L, K, B, seed=1)
@@ -54,7 +55,6 @@ def test_triton_builder_matches_naive_in_bulk():
     _assert_matches(out, scores, cand, B, L)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_builder_matches_naive_varying_predecessors():
     # Per-predecessor orders differ here, so a non-self-sorting reference that
     # reads ``cand`` by raw rank would diverge from the kernel's per-row
@@ -66,7 +66,6 @@ def test_triton_builder_matches_naive_varying_predecessors():
     _assert_matches(out, scores, cand, B, L)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_builder_clamps_when_fewer_prefixes():
     R, L, K, B = 3, 3, 2, 30
     scores, cand = _raw_inputs(R, L, K, B, seed=2)
@@ -79,7 +78,6 @@ def test_triton_builder_clamps_when_fewer_prefixes():
     _assert_matches(out, scores, cand, B, L)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_builder_matches_naive_at_depth_sixteen():
     """The Stage-0 L=16 depth cap packs: a 16-deep path can set the int64 sign
     bit, so the heap tie-break must compare paths unsignedly; on real (rarely
@@ -91,7 +89,6 @@ def test_triton_builder_matches_naive_at_depth_sixteen():
     _assert_matches(out, scores, cand, B, L)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_builder_depth_sixteen_is_deterministic_across_builds():
     """L=16 must not flip order between builds from sign-wrapped paths: the
     same input always emits the same tree (the heap path comparison is
@@ -106,7 +103,6 @@ def test_triton_builder_depth_sixteen_is_deterministic_across_builds():
     assert torch.equal(a.words, b.words)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_builder_strides_by_drafter_steps():
     """The drafter emits ``num_speculative_steps`` score rows per request while
     the tree depth cap L can be smaller (default ``min(num_spec,

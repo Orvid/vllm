@@ -40,7 +40,7 @@ def _offline_models_present() -> bool:
 
 
 def _run_engine(
-    *, method: str | None, dtype: str = "bfloat16"
+    *, method: str | None
 ) -> tuple[list[list[int]], list[dict[int, float]]]:
     from vllm import LLM, SamplingParams
 
@@ -58,13 +58,10 @@ def _run_engine(
         enforce_eager=True,
         async_scheduling=False,
         max_model_len=192,
-        dtype=dtype,
+        dtype="bfloat16",
         gpu_memory_utilization=0.7,
         trust_remote_code=True,
         disable_log_stats=True,
-        attention_config=(
-            {"backend": "FLEX_ATTENTION"} if dtype == "float32" else None
-        ),
     )
     out = llm.generate(
         _PROMPTS, SamplingParams(max_tokens=16, temperature=0.0, logprobs=2)
@@ -79,25 +76,10 @@ def _run_engine(
 @pytest.mark.skipif(
     not _offline_models_present(), reason="needs CUDA and a public model download"
 )
-def test_df2t_co_batch_fresh_prefill_verifies_fa4() -> None:
+def test_df2t_co_batch_fresh_prefill_matches_target() -> None:
     """A fresh-prefill (C == 0) request co-scheduled with a tree decode
-    (default batching, fa4 vehicle) no longer asserts and both requests draw
-    the greedy target's first token."""
-    ref_ids, _ = _run_engine(method=None)
-    ids, _ = _run_engine(method="dflash")
-    assert [r[0] for r in ids] == [r[0] for r in ref_ids], (
-        "the co-batched requests must verify their first token correctly "
-        "(no assert, no mask-token garbage)"
-    )
-
-
-@pytest.mark.skipif(
-    not _offline_models_present(), reason="needs CUDA and a public model download"
-)
-def test_df2t_co_batch_fresh_prefill_lossless_fp32() -> None:
-    """Same co-batch fresh-prefill scenario on the default tree-verify vehicle
-    in fp32: both requests' T=0 output equals the plain target's greedy
-    walk."""
-    ref_ids, ref_probs = _run_engine(method=None, dtype="bfloat16")
-    ids, probs = _run_engine(method="dflash", dtype="bfloat16")
+    verifies correctly: both requests' T=0 output tracks the plain target's
+    greedy walk within the bf16 near-tie rule."""
+    ref_ids, ref_probs = _run_engine(method=None)
+    ids, probs = _run_engine(method="dflash")
     assert_t0_parity(ids, ref_ids, probs, ref_probs, "co-batch parity")

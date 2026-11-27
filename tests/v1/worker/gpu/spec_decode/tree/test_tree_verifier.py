@@ -35,6 +35,14 @@ from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import (
 _DEVICES = ["cpu", "cuda"]
 
 
+class _SamplingParams(TypedDict, total=False):
+    """Sampling parameters a case passes to the verifier / reference."""
+
+    temperature: float
+    top_k: int
+    top_p: float
+
+
 def _make_slot_layer(num_slots, num_heads, head_dim, device="cuda", num_blocks=1):
     """Engine-style LBNHC per-layer view: (logical view, physical storage).
 
@@ -90,10 +98,9 @@ def _compute_tree_depths(parents: torch.Tensor) -> torch.Tensor:
 def test_df2t_verify_supports_logprobs():
     """The tree verify path no longer rejects ``logprobs`` requests.
 
-    The old fail-closed raise (``_tree_verify_rejects_logprobs``) is gone: a
-    tree request that asks for logprobs gets real per-token logprobs and one
-    that does not asks for none. The draw-row mapping, logprob values and
-    per-request CSR layout are pinned in ``test_df2t_tree_logprobs.py``.
+    Tree requests that ask for logprobs get real per-token logprobs and the
+    rest ask for none. The draw-row mapping, logprob values and per-request
+    CSR layout are pinned in ``test_tree_logprobs.py``.
     """
     import numpy as np
 
@@ -908,14 +915,6 @@ def _tree_compaction_phys(req_bt, c, max_delta, block_size):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-class _SamplingParams(TypedDict, total=False):
-    """Sampling parameters a case passes to the verifier / reference."""
-
-    temperature: float
-    top_k: int
-    top_p: float
-
-
 def test_model_runner_df2t_compaction_wiring_moves_per_group():
     """``compact_tree_accepted_kv`` (the manager wiring) relocates each
     accepted node's KV from its scattered ``C + 1 + arena`` block-slot to the

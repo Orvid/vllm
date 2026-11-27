@@ -19,11 +19,11 @@ autoregressive decode loop. It tallies (anchor, emitted) transitions and asserts
 
 Run as a test::
 
-    .venv/bin/python -m pytest -s tests/evals/df2t_losslessness.py
+    .venv/bin/python -m pytest -s tests/evals/tree_losslessness.py
 
 or as a script with tunable knobs::
 
-    .venv/bin/python tests/evals/df2t_losslessness.py --steps 1000 --replicas 64
+    .venv/bin/python tests/evals/tree_losslessness.py --steps 1000 --replicas 64
 
 Requires CUDA (the tree builder is a Triton kernel). The gate is hard: lower
 the sample-count/threshold knobs or skip only if CUDA is truly unavailable;
@@ -152,7 +152,7 @@ def _decode(
     apply_top_k_top_p on a per-request SamplingStates), one token is drawn
     per row with the production Gumbel sampler keyed by (request seed, row
     position), and ``TreeVerifier.walk`` traverses the trees — the exact
-    architecture ``_tree_verify`` uses in serving — instead of the
+    architecture production serving uses — instead of the
     verifier's reference-convention ``_processed`` and per-round draws. Row
     positions follow serving: anchor at ``C``, node at ``C + depth``, and
     ``C`` advances by the emitted token count each step.

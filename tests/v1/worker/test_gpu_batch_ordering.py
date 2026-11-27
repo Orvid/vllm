@@ -315,20 +315,19 @@ def test_no_speculator_dispatches_on_query_length_alone():
     )
 
 
-def test_df2t_decode_query_len_uses_tree_decode_width():
+def test_decode_query_len_uses_tree_width_and_sampled_tokens():
     """The target verify decode width for tree verification is the static tree width
     (``1 + nodes_max``), decoupled from ``num_speculative_steps``; other
-    methods keep ``steps + bonus``."""
-    df2t_cfg = SimpleNamespace(
-        use_df2t=lambda: True, use_tree=lambda: True, tree_decode_width=65
-    )
+    methods keep ``steps + newly sampled tokens`` (zero for a diffusion
+    canvas)."""
+    df2t_cfg = SimpleNamespace(use_tree=lambda: True, tree_decode_width=65)
     assert (
         _resolve_decode_query_len(
             df2t_cfg, num_speculative_steps=15, num_new_sampled_per_step=1
         )
         == 65
     )
-    dflash_cfg = SimpleNamespace(use_df2t=lambda: False, use_tree=lambda: False)
+    dflash_cfg = SimpleNamespace(use_tree=lambda: False)
     assert (
         _resolve_decode_query_len(
             dflash_cfg, num_speculative_steps=15, num_new_sampled_per_step=1
@@ -338,6 +337,14 @@ def test_df2t_decode_query_len_uses_tree_decode_width():
     assert (
         _resolve_decode_query_len(
             None, num_speculative_steps=7, num_new_sampled_per_step=1
+        )
+        == 8
+    )
+    # A diffusion canvas declares zero newly sampled tokens: the decode
+    # query stays the canvas length, not one token wider.
+    assert (
+        _resolve_decode_query_len(
+            None, num_speculative_steps=8, num_new_sampled_per_step=0
         )
         == 8
     )

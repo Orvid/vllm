@@ -18,7 +18,7 @@ stream as the plain (non-speculative) target run with the same parameters.
     near-ties at bf16 and previously forced an fp32 comparison). T=0 removes
     the RNG from the comparison; T>0 distribution-parity of the processed rows
     is pinned at the kernel level in
-    ``tests/v1/worker/gpu/spec_decode/tree/test_df2t_tree_sampling.py``.
+    ``tests/v1/worker/gpu/spec_decode/tree/test_tree_sampling.py``.
 """
 
 import gc

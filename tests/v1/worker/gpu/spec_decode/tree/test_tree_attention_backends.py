@@ -44,7 +44,6 @@ def _spec_config():
     return types.SimpleNamespace(
         method="dflash",
         use_tree=lambda: True,
-        use_df2t=lambda: True,
         max_tree_budget=64,
         num_draft_rows_per_req=64,
         num_speculative_tokens=5,
@@ -222,3 +221,47 @@ def test_backend_verifies_trees_fa4(use_cuda_graph, qwen3_config_path, workspace
         workspace_init,
         flash_attn_version=4,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fa_tree_split_workspace_reserves_v_head_size(monkeypatch, qwen3_config_path):
+    """The tree split's merge buffer is shaped by the output's V head size,
+    which can exceed the Q/K head dim; the builder's reservation must cover
+    it, or an eager mixed step would grow the locked workspace."""
+    from vllm.v1.attention.backends import flash_attn as fa_module
+    from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionMetadataBuilder,
+    )
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    captured: list[tuple[tuple[int, ...], torch.dtype]] = []
+
+    class _Workspace:
+        def get_simultaneous(self, *shapes):
+            captured.extend(shapes)
+
+    monkeypatch.setattr(fa_module, "current_workspace_manager", lambda: _Workspace())
+
+    vllm_config = create_vllm_config(
+        model_name=qwen3_config_path,
+        max_model_len=1024,
+        block_size=BLOCK_SIZE,
+        num_gpu_blocks=64,
+        max_num_seqs=8,
+        max_num_batched_tokens=512,
+    )
+    vllm_config.speculative_config = _spec_config()
+    kv_spec = FullAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=64,
+        head_size_v=128,
+        dtype=torch.bfloat16,
+    )
+    with set_current_vllm_config(vllm_config):
+        FlashAttentionMetadataBuilder(kv_spec, ["placeholder"], vllm_config, DEVICE)
+
+    assert captured, "the tree builder must reserve its split workspace"
+    shape, dtype = captured[0]
+    assert shape[2] == 128
+    assert dtype == vllm_config.model_config.dtype

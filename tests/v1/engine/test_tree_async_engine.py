@@ -11,9 +11,10 @@ the plain target's greedy continuation for every request. A dropped or
 misrouted tree would skip compaction, leave accepted KV scattered, and the next
 step would attend garbage and diverge.
 
-Exact T=0 token parity is only a valid oracle in fp32: in bf16 the target's
-own greedy walk flips on one-ulp logit ties with batch shape (even without
-speculative decoding), so both runs use fp32 on the flex vehicle.
+Rows run in bf16, whose different batch shapes (the tree verify batch is
+1 + B rows per request wide) can flip an argmax between two tokens whose
+log-probabilities are within rounding noise; parity uses the suite's near-tie
+rule (``assert_t0_parity``) rather than exact token equality.
 """
 
 import gc
@@ -24,6 +25,8 @@ from vllm.platforms import current_platform
 
 if not current_platform.is_cuda():
     pytest.skip(reason="df2t requires CUDA", allow_module_level=True)
+
+from tests.v1.engine.tree_test_utils import assert_t0_parity
 
 _TARGET = "Qwen/Qwen3-8B"
 _DRAFT = "z-lab/Qwen3-8B-DFlash-b16"
@@ -38,11 +41,11 @@ def _offline_models_present() -> bool:
 
 def _run_engine(
     *, async_scheduling: bool, method: str | None, max_tokens: int
-) -> list[list[int]]:
+) -> tuple[list[list[int]], list[dict[int, float]]]:
     from vllm import LLM, SamplingParams
 
     speculative_config = None
-    if method == "df2t":
+    if method is not None:
         speculative_config = {
             "method": method,
             "model": _DRAFT,
@@ -68,11 +71,15 @@ def _run_engine(
         disable_log_stats=True,
         attention_config={"backend": "FLEX_ATTENTION"},
     )
-    out = llm.generate(_PROMPTS, SamplingParams(max_tokens=max_tokens, temperature=0.0))
+    out = llm.generate(
+        _PROMPTS,
+        SamplingParams(max_tokens=max_tokens, temperature=0.0, logprobs=2),
+    )
     ids = [list(o.outputs[0].token_ids) for o in out]
+    probs = [o.outputs[0].logprobs for o in out]
     del llm
     gc.collect()
-    return ids
+    return ids, probs
 
 
 @pytest.mark.skipif(
@@ -80,15 +87,16 @@ def _run_engine(
 )
 def test_df2t_async_multi_batch_t0_matches_greedy_reference() -> None:
     """Two requests through the concurrent async batch queue produce, at T=0,
-    exactly the greedy target continuation for BOTH requests — the tree must
-    be carried to the right request across the overlapping batches, and the
+    the greedy target continuation for BOTH requests — the tree must be
+    carried to the right request across the overlapping batches, and the
     accepted-KV compaction must leave the next step attending the relocated
     canonical slots."""
-    reference = _run_engine(async_scheduling=False, method=None, max_tokens=16)
-    async_ids = _run_engine(async_scheduling=True, method="dflash", max_tokens=16)
+    reference, ref_probs = _run_engine(
+        async_scheduling=False, method=None, max_tokens=16
+    )
+    async_ids, async_probs = _run_engine(
+        async_scheduling=True, method="dflash", max_tokens=16
+    )
 
     assert len(async_ids) == len(_PROMPTS) == len(reference)
-    for i, expected in enumerate(reference):
-        assert async_ids[i] == expected, (
-            f"request {i}: async df2t T=0 diverges from the greedy reference"
-        )
+    assert_t0_parity(async_ids, reference, async_probs, ref_probs, "async df2t")

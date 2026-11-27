@@ -171,6 +171,7 @@ def test_fused_mtp_head_ratio_guard(num_v_heads: int, expected: bool) -> None:
         spec_sequence_masks=object(),
         num_decodes=0,
         num_spec_decodes=1,
+        tree_verify=None,
     )
 
     assert (
@@ -327,7 +328,7 @@ def test_fused_model_path_matches_reference(
     )
     mixed_qkvz = torch.cat((mixed_qkv, output_gate.flatten(1)), dim=-1)
     ba = torch.cat((b, a), dim=-1)
-    context = types.SimpleNamespace(attn_metadata={PREFIX: metadata}, tree_verify=None)
+    context = types.SimpleNamespace(attn_metadata={PREFIX: metadata})
 
     reference_layer = _build_layer(
         vllm_config,

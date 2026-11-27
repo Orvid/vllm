@@ -28,7 +28,7 @@ def assert_t0_parity(
     the tree verify batch (1 + B rows per request) differs from the chain
     batch, so an argmax can flip between two tokens whose log-probabilities
     are within rounding noise of each other. The lossless guarantee itself is
-    pinned bit-exactly in fp32 by ``tests/evals/df2t_losslessness.py``; here
+    pinned bit-exactly in fp32 by ``tests/evals/tree_losslessness.py``; here
     a flip is accepted only when the two emitted tokens' log-probabilities
     agree within the bf16 slack.
 

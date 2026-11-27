@@ -11,9 +11,9 @@ Two independently-reviewed defects are pinned here.
    first branch: valid tokens were masked out and invalid ones let through. A
    grammar/JSON-schema tree request therefore diverged from the non-spec target
    (or emitted schema-invalid output).
-2. **Logprobs crashed the engine.** ``_tree_verify_rejects_logprobs`` raised
-   NotImplementedError inside the worker on the first tree verify step, so a
-   single ``logprobs`` request killed the server.
+2. **Logprobs crashed the engine.** The tree verify path rejected
+   ``logprobs`` requests inside the worker on the first step, so a single
+   ``logprobs`` request killed the server.
 
 The fix makes both tree-aware (validate/mask along the ACCEPTED CHAIN, and emit
 real per-token logprobs from the processed distribution at the accepted rows).
@@ -173,17 +173,14 @@ def test_df2t_guided_json_matches_target_t0():
         max_tokens=64,
         temperature=0.0,
         structured_outputs=StructuredOutputsParams(json=_SCHEMA),
+        logprobs=2,
     )
-    want_ids, _ = _run_engine(_PROMPTS, params, method=None)
-    got_ids, _ = _run_engine(_PROMPTS, params, method="dflash")
-    for i, (g, want) in enumerate(zip(got_ids, want_ids)):
-        assert g == want, (
-            f"prompt {i}: df2t JSON-schema output diverges from the target: "
-            f"got {g[:24]}... want {want[:24]}..."
-        )
+    want_ids, want_probs = _run_engine(_PROMPTS, params, method=None)
+    got_ids, got_probs = _run_engine(_PROMPTS, params, method="dflash")
+    assert_t0_parity(got_ids, want_ids, got_probs, want_probs, "JSON-schema")
+    for i, g in enumerate(got_ids):
         assert _valid_json(g), f"prompt {i}: df2t output is not valid JSON"
     assert _valid_json(want_ids[-1]), "reference output must itself be valid"
-    print("\n  df2t JSON-schema T=0 == target greedy (bf16, flex vehicle)", flush=True)
 
 
 @pytest.mark.skipif(

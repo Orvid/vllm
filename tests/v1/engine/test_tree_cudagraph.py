@@ -3,8 +3,8 @@
 """End-to-end tree CUDA-graph capture of the uniform 1+B tree-verify decode.
 
 The static tree-verify decode runs through the V2 uniform FULL CUDA-graph
-machinery (decode_query_len = 1 + num_speculative_tokens). The tree's FA2/FA3
-split path reads per-step tree metadata (the persistent ``TreeVerifyContext``
+machinery (decode_query_len = tree_decode_width). The tree's FA2/FA3 split
+path reads per-step tree metadata (the persistent ``TreeVerifyContext``
 buffers refreshed between replays), so nothing is baked into the captured
 graphs. These tests drive the real engine:
 
@@ -12,7 +12,7 @@ graphs. These tests drive the real engine:
   serves tree verification without error;
 * a single-request generation matches the eager path up to bf16 near-ties;
 * a PIECEWISE-only mode also serves (per-step metadata applies the tree mask
-  identically), instead of the old FA4-mask bake which could not serve it.
+  identically).
 
 Token parity is asserted with the repository's near-tie rule
 (``assert_t0_parity``): the graph modes run the model torch-compiled (and
@@ -64,7 +64,7 @@ def _run(cudagraph_mode: str) -> tuple[list[Any], list[Any]]:
     )
     out = llm.generate(
         [_PROMPT],
-        SamplingParams(max_tokens=96, temperature=0.0, logprobs=5),
+        SamplingParams(max_tokens=96, temperature=0.0, logprobs=5, ignore_eos=True),
     )
     ids = list(out[0].outputs[0].token_ids)
     probs = [
@@ -77,9 +77,9 @@ def _run(cudagraph_mode: str) -> tuple[list[Any], list[Any]]:
 
 def _assert_graph_parity(
     graph_ids: list[int],
-    graph_probs: list[list[dict[int, float]]],
+    graph_probs: list[dict[int, float]],
     eager_ids: list[int],
-    eager_probs: list[list[dict[int, float]]],
+    eager_probs: list[dict[int, float]],
     what: str,
 ) -> None:
     assert len(graph_ids) == len(eager_ids) == 96

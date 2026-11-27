@@ -306,7 +306,7 @@ def test_df2t_per_step_verify_path_is_host_sync_free(uniform):
         "synchronize": 0,
     }, (
         "the tree verify per-step verify path must make no CUDA scalar reads, "
-        "device->host copies or synchronize calls; got {cnt.counts}"
+        f"device->host copies or synchronize calls; got {cnt.counts}"
     )
     # Test-side reads after the counting region; requires a live verification.
     for r in range(num_reqs):

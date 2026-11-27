@@ -17,14 +17,9 @@ sibling early in arena order, so the (buggy) chain advance reaches a different
 state than the node's real accepted chain.
 """
 
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-
-# These tests use only local offline model paths; never reach the HF hub.
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 import pytest
 import torch
@@ -48,7 +43,6 @@ from vllm.v1.structured_output import (
 from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
 
 TOKENIZER = "Qwen/Qwen3-0.6B"
-DRAFT_ROOT = "z-lab/Qwen3-8B-DFlash-b16"
 REGEX = "[a-z]*[0-9]+"
 MAX_WAIT_SECONDS = 60
 
@@ -75,7 +69,6 @@ class _Tree:
 
     token_ids: tuple[int, ...]  # node tokens, arena order
     parents: tuple[int, ...]  # parent arena index per node (-1 = anchor child)
-    depths: tuple[int, ...]
 
 
 def _make_tree(letters) -> _Tree:
@@ -87,7 +80,6 @@ def _make_tree(letters) -> _Tree:
     return _Tree(
         token_ids=(a, one, c, d),
         parents=(-1, -1, 0, 0),
-        depths=(1, 1, 2, 2),
     )
 
 
@@ -113,6 +105,7 @@ def _init_request(manager: StructuredOutputManager, tokenizer, req_id: str):
     sampling_params = SamplingParams(
         structured_outputs=StructuredOutputsParams(regex=REGEX)
     )
+    assert sampling_params.structured_outputs is not None
     sampling_params.structured_outputs._backend = "xgrammar"
     sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
     request = Request(
@@ -134,7 +127,7 @@ def _reference_rows(manager, request, tree: _Tree) -> list[torch.Tensor]:
     assert structured_req is not None
     grammar = structured_req.grammar
     assert isinstance(grammar, StructuredOutputGrammar)
-    nwords = (grammar.vocab_size + 31) // 32
+    nwords = (getattr(grammar, "vocab_size") + 31) // 32
     stashed = _stashed(tree)
     chains = _tree_node_chains(list(stashed.parents), list(stashed.token_ids))
     rows = []
@@ -296,7 +289,7 @@ def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(tokenizer, letters)
     the old steering produced for invalid paths.
     """
     one, c = letters["1"], letters["c"]
-    tree = _Tree(token_ids=(one, c), parents=(-1, 0), depths=(1, 2))
+    tree = _Tree(token_ids=(one, c), parents=(-1, 0))
     vllm_config = VllmConfig(
         model_config=ModelConfig(model=TOKENIZER),
         device_config=DeviceConfig(device="cpu"),

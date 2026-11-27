@@ -405,7 +405,7 @@ def test_generate_draft_budget_below_num_spec_degrades_not_crashes() -> None:
 def test_latest_tree_drafts_fails_closed_on_over_read() -> None:
     """Requesting more trees than the last build wrote must fail closed.
 
-    ``get_latest_tree_drafts(num_reqs)`` reads the persistent TreeBuilder
+    ``_latest_drafts(spec, num_reqs)`` reads the persistent TreeBuilder
     buffers; rows past the last build's width hold stale trees from an older
     batch, so an over-read must raise instead of handing out garbage. Covers
     both the eager build (``_generate_draft``) and a replayed drafter graph

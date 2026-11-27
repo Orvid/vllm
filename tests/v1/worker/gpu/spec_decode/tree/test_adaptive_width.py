@@ -199,3 +199,66 @@ def test_trim_cuts_drafts_without_touching_scheduler_output():
 def test_trim_keeps_full_width_for_structured_output():
     sched = _sched()
     assert _trim(2, sched, structured=True) is sched
+
+
+def _fake_tp(monkeypatch, rank):
+    """A two-rank TP group with a recording gloo broadcast."""
+    from vllm.v1.worker.gpu.spec_decode.tree import adaptive_width as aw
+
+    calls = []
+    group = types.SimpleNamespace(rank_in_group=rank, ranks=[0, 1], cpu_group=object())
+    monkeypatch.setattr(aw, "get_tp_group", lambda: group)
+
+    def fake_broadcast(tensor, src, group=None):
+        calls.append((tensor, src))
+        if rank != 0:
+            # Rank 0's choice arrives.
+            tensor[0] = 7
+
+    monkeypatch.setattr(aw.dist, "broadcast", fake_broadcast)
+    return calls
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tp_select_takes_rank_zeros_choice(monkeypatch, rank):
+    """Only rank 0 runs the controller; every rank takes the width from one
+    CPU (gloo) broadcast per selection."""
+    calls = _fake_tp(monkeypatch, rank)
+    ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE, tp_size=2)
+    ctl.set_cost_table(build_width_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
+    seen = []
+
+    if rank == 0:
+
+        def rank0_select(slots, timed=True):
+            seen.append("select")
+            return 4
+
+        monkeypatch.setattr(ctl, "_select", rank0_select)
+        assert ctl.select(np.array([0])) == 4
+        assert seen == ["select"]
+    else:
+
+        def rank1_select(slots, timed=True):
+            raise AssertionError("rank 1 must not run the controller")
+
+        monkeypatch.setattr(ctl, "_select", rank1_select)
+        assert ctl.select(np.array([0])) == 7
+
+    assert len(calls) == 1
+    tensor, src = calls[0]
+    assert src == 0
+    assert tensor.device.type == "cpu"
+
+
+@pytest.mark.parametrize("slots", [[], [0]])
+def test_tp_select_broadcasts_on_early_returns(monkeypatch, slots):
+    """The controller's early returns (an empty batch, and no acceptance
+    curve on the host yet) still take the single broadcast, so no rank can
+    wait alone."""
+    calls = _fake_tp(monkeypatch, 0)
+    ctl = TreeWidthController([2, 4], max_num_reqs=4, device=DEVICE, tp_size=2)
+    ctl.set_cost_table(build_width_cost_table({(2, 1): 1.0, (4, 1): 1.0}, [2, 4], 4))
+    assert ctl.select(np.array(slots, dtype=np.int64)) == 4
+    assert len(calls) == 1
+    assert calls[0][1] == 0

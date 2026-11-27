@@ -506,3 +506,53 @@ def test_plan_flashinfer_checkpoints_selects_the_state_at_each_offset():
     # Row 1: state after 128 tokens of the first prefill. Row 3: after 192
     # tokens of the third prefill, whose states start at index 3.
     assert rows == [0, 1, 0, 5]
+
+
+def test_mamba_spec_falls_back_to_canvas_length_without_spec_config():
+    """With no speculative config, the state-slot count stays
+    ``vllm_config.num_speculative_tokens`` (which is the diffusion canvas
+    length when a diffusion config is set), matching upstream; a tree
+    config instead declares zero extra slots."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+    class _Layer(MambaBase):
+        def get_state_shape(self):
+            return ((1, 2),)
+
+        def get_state_dtype(self):
+            return (torch.float32,)
+
+        @property
+        def mamba_type(self) -> MambaAttentionBackendEnum:
+            return MambaAttentionBackendEnum.GDN_ATTN
+
+    layer = _Layer()
+    cache_config = SimpleNamespace(
+        mamba_block_size=BLOCK_SIZE,
+        mamba_page_size_padded=None,
+        mamba_cache_mode="align",
+        use_replayssm=False,
+    )
+
+    no_spec = SimpleNamespace(
+        cache_config=cache_config,
+        speculative_config=None,
+        num_speculative_tokens=8,  # the diffusion canvas length
+    )
+    spec = layer.get_kv_cache_spec(no_spec)  # type: ignore[arg-type]
+    assert isinstance(spec, MambaSpec)
+    assert spec.num_speculative_blocks == 8
+
+    tree_spec = SimpleNamespace(num_state_slots_per_spec_req=0)
+    tree = layer.get_kv_cache_spec(
+        SimpleNamespace(
+            cache_config=cache_config,
+            speculative_config=tree_spec,
+            num_speculative_tokens=8,
+        )  # type: ignore[arg-type]
+    )
+    assert isinstance(tree, MambaSpec)
+    assert tree.num_speculative_blocks == 0
