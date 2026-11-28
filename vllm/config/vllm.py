@@ -722,7 +722,7 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if speculative_config is None:
             return 0
-        if speculative_config.use_tree():
+        if getattr(speculative_config, "use_tree", lambda: False)() is True:
             # Tree verification reserves the tree budget ceiling (``1 +
             # max_tree_budget``), so a tree wider than the drafter depth stays
             # expressible.
@@ -788,7 +788,10 @@ class VllmConfig:
         drafter depth.
         """
         speculative_config = self.speculative_config
-        if speculative_config is not None and speculative_config.use_tree():
+        if (
+            speculative_config is not None
+            and getattr(speculative_config, "use_tree", lambda: False)() is True
+        ):
             return speculative_config.tree_decode_width
         return 1 + self.num_speculative_tokens
 
@@ -802,7 +805,10 @@ class VllmConfig:
         """
         max_num_seqs = self.scheduler_config.max_num_seqs
         speculative_config = self.speculative_config
-        if speculative_config is not None and speculative_config.use_tree():
+        if (
+            speculative_config is not None
+            and getattr(speculative_config, "use_tree", lambda: False)() is True
+        ):
             if speculative_config.adaptive_tree_width:
                 return {
                     width + 1: max_num_seqs
@@ -3515,7 +3521,10 @@ class VllmConfig:
         with the tree mask. Whether each attention backend can verify trees
         is checked when the runner builds its attention groups."""
         spec_config = self.speculative_config
-        if spec_config is None or not spec_config.use_tree():
+        if (
+            spec_config is None
+            or getattr(spec_config, "use_tree", lambda: False)() is not True
+        ):
             return
 
         if getattr(self.cache_config, "mamba_cache_mode", None) == "all":

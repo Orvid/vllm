@@ -403,7 +403,7 @@ class MambaHybridModelState(DefaultModelState):
         return attn_metadata
 
     def _tree_widths(self, input_batch: InputBatch) -> torch.Tensor | None:
-        tree_batch = input_batch.tree_batch
+        tree_batch = getattr(input_batch, "tree_batch", None)
         return None if tree_batch is None else tree_batch.widths
 
     def _tree_state_seq_lens(

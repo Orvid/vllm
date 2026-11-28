@@ -1036,7 +1036,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Adjust the dummy token count only when the expanded draft batch
         # would exceed the token budget.
         num_reqs = min(num_tokens, self.max_num_reqs)
-        self.tree_mgr.set_dummy_step_width(uniform_query_len)
+        tree_mgr = getattr(self, "tree_mgr", None)
+        if tree_mgr is not None:
+            tree_mgr.set_dummy_step_width(uniform_query_len)
         if uniform_query_len is not None:
             # A uniform decode at a query length other than decode_query_len
             # (an adaptive tree verify width).
@@ -1204,7 +1206,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
-        self.tree_mgr.reserve_compaction(self.get_kv_cache_spec())
+        tree_mgr = getattr(self, "tree_mgr", None)
+        if tree_mgr is not None and hasattr(self, "get_kv_cache_spec"):
+            tree_mgr.reserve_compaction(self.get_kv_cache_spec())
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
@@ -2090,7 +2094,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     scheduler_output, empty_output
                 )
 
-        if not dummy_run:
+        if not dummy_run and isinstance(
+            getattr(self, "tree_mgr", None), TreeVerificationManager
+        ):
             scheduler_output = self.tree_mgr.trim_verify_width(scheduler_output)
 
         # Get batch descriptor and sync across DP ranks.
@@ -2125,6 +2131,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        decode_lens = getattr(self, "_decode_query_lens", None)
+        if not isinstance(decode_lens, (set, frozenset, list, tuple, dict)):
+            decode_lens = {self.decode_query_len}
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2139,7 +2149,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_ubatching=(
                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
             ),
-            uniform_decode=uniform_tok_count in self._decode_query_lens,
+            uniform_decode=uniform_tok_count in decode_lens,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
 
