@@ -30,6 +30,9 @@ def _fake_draft_model_config() -> SimpleNamespace:
     mask_token_id)."""
     return SimpleNamespace(
         architectures=[ARCH],
+        speculator_config_class=(
+            "vllm.v1.worker.gpu.spec_decode.dflash2.config.DFlash2SpeculatorConfig"
+        ),
         use_mla=False,
         hf_config=SimpleNamespace(
             num_hidden_layers=2,
@@ -148,6 +151,7 @@ def test_plain_dflash_drafts_trees_from_its_position_distributions() -> None:
     vllm_config.speculative_config.draft_model_config.architectures = [
         "DFlashDraftModel"
     ]
+    vllm_config.speculative_config.draft_model_config.speculator_config_class = None
     spec = init_speculator(vllm_config, torch.device("cpu"), _req_states())
 
     assert isinstance(spec, DFlashSpeculator)

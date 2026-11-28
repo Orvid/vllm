@@ -16,14 +16,16 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
+PP_POSITIONS_KEY = "pp_positions"
 
-@dataclass
+
+@dataclass(slots=True)
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
 
     event: torch.cuda.Event
 
-    sampled_tokens: torch.Tensor  # [num_reqs, max_sample_len]
+    sampled_tokens: torch.Tensor  # [num_reqs, sample_len]
     num_sampled: torch.Tensor  # [num_reqs]
     num_rejected: torch.Tensor  # [num_reqs]
     idx_mapping: torch.Tensor  # [num_reqs]
@@ -126,33 +128,120 @@ class PPHandler:
         self.broadcast_group = get_pp_group().make_sibling_device_group(
             group_desc="pp_broadcast"
         )
-        self.aux_hidden_state_relay_keys: tuple[str, ...] = ()
+        # Whether sampled tokens were broadcast this step.
+        self.sampled_tokens_broadcast = False
+        # Aux hidden states taken by earlier stages, and by this non-last stage.
+        self.upstream_aux_keys: tuple[str, ...] = ()
+        self.local_aux_keys: tuple[str, ...] = ()
+        self.num_aux_hidden_states = 0
+        # Whether positions depend on encoder outputs, which only the first
+        # stage has, so later stages use the first stage's positions.
+        self.relay_positions = False
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
 
-    def configure_aux_hidden_state_relay(self, model: torch.nn.Module) -> None:
-        from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
-            aux_hidden_state_relay_keys,
-        )
+    def _sample_len(self, input_batch: InputBatch) -> int:
+        # Width of the sampled-token broadcast. Must be the same on all ranks.
+        return self.max_sample_len if input_batch.num_draft_tokens > 0 else 1
 
-        self.aux_hidden_state_relay_keys = aux_hidden_state_relay_keys(model)
+    def configure_aux_hidden_state_relay(self, model: torch.nn.Module) -> None:
+        from vllm.model_executor.models.interfaces import get_eagle_decoder
+
+        decoder = get_eagle_decoder(model)
+        assert decoder is not None
+        self.upstream_aux_keys, self.local_aux_keys = (
+            decoder.aux_hidden_state_slot_keys()
+        )
+        self.num_aux_hidden_states = len(decoder.aux_hidden_state_layers)
 
     def relay_aux_hidden_states(
         self,
         intermediate_tensors: IntermediateTensors | None,
         output_intermediate_tensors: IntermediateTensors,
     ) -> IntermediateTensors:
-        if not self.aux_hidden_state_relay_keys:
+        """Forward earlier stages' aux hidden states next to this stage's."""
+        missing = [
+            key
+            for key in self.local_aux_keys
+            if key not in output_intermediate_tensors.tensors
+        ]
+        if missing:
+            raise RuntimeError(
+                f"The model did not send aux hidden states {missing} to the next "
+                "PP stage; its forward must add pack_local_aux_hidden_states() "
+                "to the IntermediateTensors it returns."
+            )
+        if not self.upstream_aux_keys:
             return output_intermediate_tensors
         assert intermediate_tensors is not None
         return IntermediateTensors(
             output_intermediate_tensors.tensors
-            | {
-                key: intermediate_tensors[key]
-                for key in self.aux_hidden_state_relay_keys
-            }
+            | {key: intermediate_tensors[key] for key in self.upstream_aux_keys}
         )
+
+    def add_positions_buffer(
+        self,
+        intermediate_tensors: IntermediateTensors,
+        max_num_tokens: int,
+        num_dims: int,
+    ) -> None:
+        """Add the relayed positions to the persistent intermediate tensors,
+        which every PP transport checks received tensors against."""
+        if not self.relay_positions:
+            return
+        intermediate_tensors[PP_POSITIONS_KEY] = torch.zeros(
+            (max_num_tokens, num_dims), dtype=torch.int64, device=self.device
+        )
+
+    def send_positions(
+        self, output_intermediate_tensors: IntermediateTensors, positions: torch.Tensor
+    ) -> IntermediateTensors:
+        """Add this step's positions to the tensors sent to the next stage."""
+        if not self.relay_positions:
+            return output_intermediate_tensors
+        # Token-major, since IntermediateTensors are sliced along dim 0.
+        token_major = positions.movedim(-1, 0).contiguous()
+        return IntermediateTensors(
+            output_intermediate_tensors.tensors | {PP_POSITIONS_KEY: token_major}
+        )
+
+    def receive_positions(
+        self,
+        intermediate_tensors: IntermediateTensors,
+        positions: torch.Tensor,
+        num_tokens: int,
+    ) -> None:
+        """Overwrite the locally prepared positions with the first stage's."""
+        if not self.relay_positions:
+            return
+        received = intermediate_tensors[PP_POSITIONS_KEY][:num_tokens]
+        positions[..., :num_tokens].copy_(received.movedim(0, -1))
+
+    def add_upstream_aux_hidden_states(
+        self,
+        intermediate_tensors: IntermediateTensors | None,
+        model_output: torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]],
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Turn the last stage's model output, which carries only the aux hidden
+        states this stage took, into the full list the speculator reads. Call it
+        once per forward."""
+        if isinstance(model_output, tuple):
+            hidden_states, aux_hidden_states = model_output
+        else:
+            hidden_states, aux_hidden_states = model_output, []
+        if self.upstream_aux_keys:
+            assert intermediate_tensors is not None
+            aux_hidden_states = [
+                intermediate_tensors[key] for key in self.upstream_aux_keys
+            ] + aux_hidden_states
+        if len(aux_hidden_states) != self.num_aux_hidden_states:
+            raise RuntimeError(
+                f"The last PP stage has {len(aux_hidden_states)} aux hidden states "
+                f"for {self.num_aux_hidden_states} requested layers; the model's "
+                "forward must take them at global layer indices."
+            )
+        return hidden_states, aux_hidden_states
 
     def get_prev_sampled_outputs(
         self, draft_tokens_to_update: torch.Tensor | None = None
@@ -199,6 +288,7 @@ class PPHandler:
             num_sampled=slot.num_sampled,
             num_rejected=slot.num_rejected,
             idx_mapping=idx_mapping,
+            draft_tokens=slot.draft_tokens,
         )
         if slot.tree_packed is not None or slot.accepted_arenas is not None:
             tree_widths = None
@@ -223,7 +313,6 @@ class PPHandler:
     def broadcast_drafts(
         self,
         draft_tokens: torch.Tensor,
-        input_batch: InputBatch,
         tree_packed: torch.Tensor | None = None,
         tree_widths: np.ndarray | None = None,
     ) -> None:
@@ -231,49 +320,41 @@ class PPHandler:
         (and, for tree verification, build the same trees, verifying each
         request's next step at ``tree_widths``, ``[num_reqs]``)."""
         assert self.is_last_rank
-        if compute_need_sampled_mask(input_batch) is None:
-            return
-        with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_stream(self.main_stream)
-            send = draft_tokens[input_batch.idx_mapping].contiguous()
-            # Must record the idx_mapping tensor since it was allocated
-            # on the main stream.
-            input_batch.idx_mapping.record_stream(self.broadcast_stream)
-            torch.distributed.broadcast(
-                send, src=self.last_rank, group=self.broadcast_group
-            )
-            if self.tree_packed_width:
-                relay = torch.empty(
-                    send.shape[0],
-                    self.tree_packed_width + 1,
-                    dtype=torch.int64,
-                    device=self.device,
-                )
-                if tree_packed is None:
-                    relay[:, : self.tree_packed_width].zero_()
-                else:
-                    # A copy: the selector rewrites its buffer next step.
-                    relay[:, : self.tree_packed_width].copy_(tree_packed)
-                    tree_packed.record_stream(self.broadcast_stream)
-                if tree_widths is None:
-                    # 0: the full width (no adaptive width).
-                    relay[:, -1].zero_()
-                else:
-                    relay[:, -1] = torch.from_numpy(tree_widths.astype(np.int64)).to(
-                        self.device
-                    )
+        if self.sampled_tokens_broadcast:
+            with torch.cuda.stream(self.broadcast_stream):
+                self.broadcast_stream.wait_stream(self.main_stream)
                 torch.distributed.broadcast(
-                    relay, src=self.last_rank, group=self.broadcast_group
+                    draft_tokens, src=self.last_rank, group=self.broadcast_group
                 )
+                draft_tokens.record_stream(self.broadcast_stream)
+                if self.tree_packed_width:
+                    relay = torch.empty(
+                        draft_tokens.shape[0],
+                        self.tree_packed_width + 1,
+                        dtype=torch.int64,
+                        device=self.device,
+                    )
+                    if tree_packed is None:
+                        relay[:, : self.tree_packed_width].zero_()
+                    else:
+                        # A copy: the selector rewrites its buffer next step.
+                        relay[:, : self.tree_packed_width].copy_(tree_packed)
+                        tree_packed.record_stream(self.broadcast_stream)
+                    if tree_widths is None:
+                        # 0: the full width (no adaptive width).
+                        relay[:, -1].zero_()
+                    else:
+                        relay[:, -1] = torch.from_numpy(
+                            tree_widths.astype(np.int64)
+                        ).to(self.device)
+                    torch.distributed.broadcast(
+                        relay, src=self.last_rank, group=self.broadcast_group
+                    )
 
-    def receive(self, input_batch: InputBatch) -> bool:
+    def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
         """Returns True iff sampled tokens need to be gathered from *all*
-        requests in the batch.
-
-        Args:
-            input_batch: This step's batch.
-
-        """
+        requests in the batch. `recv_drafts` must match whether the last rank
+        calls `broadcast_drafts` for this step."""
         assert not self.is_last_rank
         need_sampled_mask = compute_need_sampled_mask(input_batch)
         if need_sampled_mask is None:
@@ -290,8 +371,9 @@ class PPHandler:
         num_reqs = input_batch.num_reqs
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
+            sample_len = self._sample_len(input_batch)
             sampled_tokens = torch.empty(
-                num_reqs, self.max_sample_len, dtype=torch.int64, device=self.device
+                num_reqs, sample_len, dtype=torch.int64, device=self.device
             )
             combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
             torch.distributed.broadcast(
@@ -315,15 +397,8 @@ class PPHandler:
                 accepted_arenas = relay[:, : self.tree_arena_width]
                 tree_anchors = relay[:, -1]
             draft_tokens = None
-            tree_packed = None
-            tree_widths = None
-            if self.num_speculative_steps > 0:
-                draft_tokens = torch.empty(
-                    num_reqs,
-                    self.num_draft_tokens,
-                    dtype=torch.int64,
-                    device=self.device,
-                )
+            if recv_drafts:
+                draft_tokens = sampled_tokens.new_empty(num_reqs, self.num_draft_tokens)
                 torch.distributed.broadcast(
                     draft_tokens, src=self.last_rank, group=self.broadcast_group
                 )
@@ -385,24 +460,24 @@ class PPHandler:
         assert self.is_last_rank
         if compute_need_sampled_mask(input_batch) is None:
             # No request needs sampled outputs for a subsequent decode step.
+            self.sampled_tokens_broadcast = False
             return
         verifies_trees = (
             self.tree_arena_width > 0 and input_batch.tree_batch is not None
         )
 
         assert sampled_token_ids.dtype == torch.int64
+        self.sampled_tokens_broadcast = True
 
         if current_platform.is_xpu():
             self.main_stream.synchronize()
 
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
-            send_tokens = torch.nn.functional.pad(
-                sampled_token_ids,
-                (0, self.max_sample_len - sampled_token_ids.shape[-1]),
-            )
+            # receive() allocates the same width on the other ranks.
+            assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
             torch.distributed.broadcast(
-                send_tokens.contiguous(),
+                sampled_token_ids.contiguous(),
                 src=self.last_rank,
                 group=self.broadcast_group,
             )

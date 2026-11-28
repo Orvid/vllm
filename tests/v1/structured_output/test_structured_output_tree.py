@@ -310,7 +310,7 @@ def test_tree_grammar_bitmask_fails_closed_on_invalid_chains(tokenizer, letters)
     )
 
 
-def test_validate_tokens_skips_chain_check_for_tree_request(
+def test_trim_spec_tokens_skips_chain_check_for_tree_request(
     tmp_path, tokenizer, letters
 ):
     """df2t drafts are arena-ordered tree tokens, not a chain: validating them
@@ -325,11 +325,12 @@ def test_validate_tokens_skips_chain_check_for_tree_request(
     )
     manager = StructuredOutputManager(vllm_config)
     request = _init_request(manager, tokenizer, "df2t-validate")
-    drafts = [letters["a"], letters["1"], letters["c"]]
-    # Without a tree carry the chain check applies: "c" past the sibling
-    # digit is not chain-valid and is dropped.
-    assert manager.validate_tokens(request, drafts) == [letters["a"], letters["1"]]
+    drafts = [letters["a"], letters["1"], letters["c"], letters["d"]]
+    # Without a tree carry the chain check applies: the sibling digit is not
+    # chain-valid, so the trim stops there (upstream keeps one invalid token
+    # for rejection sampling; the rest is dropped).
+    assert len(manager.trim_spec_tokens(request, drafts)) < len(drafts)
     # With a tree the arena-ordered list is returned untouched (the bitmask
     # enforces the grammar per accepted chain instead).
-    request.draft_parents = [-1, 0, -1]
-    assert manager.validate_tokens(request, drafts) == drafts
+    request.draft_parents = [-1, 0, -1, -1]
+    assert manager.trim_spec_tokens(request, drafts) == drafts

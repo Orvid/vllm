@@ -4,7 +4,7 @@ meta:
   provider: "Meta"
   description: "Llama 3.3 70B dense model with NVIDIA FP8/FP4 quantized variants for Hopper and Blackwell GPUs"
   date_added: 2025-08-06
-  date_updated: 2026-09-22
+  date_updated: 2026-11-24
   tasks:
     - text
   performance_headline: ""
@@ -75,6 +75,7 @@ variants:
     label: "FP8 (RedHat)"
     vram_minimum_gb: 84
     description: "RedHatAI FP8 (E4M3) with dynamic per-token activation quantization"
+    supported_hardware: [h100, h200, b200, gb200]
     extra_args:
       - "--kv-cache-dtype"
       - "fp8"
@@ -95,6 +96,7 @@ variants:
     label: "FP8 Block (RedHat)"
     vram_minimum_gb: 84
     description: "RedHatAI FP8 block quantization"
+    supported_hardware: [h100, h200, b200, gb200, xeon6]
     extra_args:
       - "--kv-cache-dtype"
       - "fp8"
@@ -105,6 +107,7 @@ variants:
     label: "NVFP4 (RedHat)"
     vram_minimum_gb: 46
     description: "RedHatAI NVFP4 quantization"
+    supported_hardware: [b200, gb200]
 
 compatible_strategies:
   - single_node_tp
@@ -140,7 +143,6 @@ hardware_overrides:
     extra_args:
       - "--block-size"
       - "64"
-      - "--enforce-eager"
       - "--no-enable-prefix-caching"
       - "--disable-sliding-window"
       - "--max-model-len"
@@ -268,7 +270,6 @@ guide: |
     meta-llama/Llama-3.3-70B-Instruct \
     --tensor-parallel-size 4 \
     --block-size 64 \
-    --enforce-eager \
     --no-enable-prefix-caching \
     --disable-sliding-window \
     --max-model-len 9472 \

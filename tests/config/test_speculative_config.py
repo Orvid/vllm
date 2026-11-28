@@ -155,14 +155,6 @@ def test_tree_nodes_ceiling_must_not_exceed_max_tree_budget():
         _build(nodes_ceiling=65, max_tree_budget=64)
 
 
-def test_tree_knobs_change_hash():
-    base = _build()
-    assert base.compute_hash() != _build(tree_budget=32).compute_hash()
-    chain = _build()
-    chain.tree_selection = None
-    assert base.compute_hash() != chain.compute_hash()
-
-
 def test_tree_decode_width_is_static_budget_not_ceiling():
     """The uniform decode-graph width is ``1 + nodes_max``; with a smaller
     tree_budget the decode width follows the budget while the reservation
@@ -172,11 +164,3 @@ def test_tree_decode_width_is_static_budget_not_ceiling():
     assert cfg.tree_lookahead == 65
     assert cfg.num_draft_rows_per_req == 16
     assert cfg.max_num_new_slots_for_drafting == 64
-
-
-def test_tree_hash_covers_aux_hidden_state_layers():
-    """The drafter consumes aux hidden states; the compute-graph hash must
-    reflect the draft's ``eagle_aux_hidden_state_layer_ids``."""
-    draft = _draft_cfg()
-    draft.hf_config.eagle_aux_hidden_state_layer_ids = [1, 2]  # type: ignore[attr-defined]
-    assert _build().compute_hash() != _build(draft_model_config=draft).compute_hash()

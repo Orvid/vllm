@@ -234,7 +234,7 @@ def test_tree_verifier_chain_equals_greedy_walk_t0():
         # DFlash2 greedy walk, re-derived without any tree machinery.
         expected: list[int] = []
         u = -1
-        for d in range(B + 1):
+        for _d in range(B + 1):
             row = 0 if u == -1 else 1 + u
             a = int(torch.argmax(target_logits[r, row]).item())
             expected.append(a)
@@ -585,10 +585,7 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
     (block_size access on a uniform KV group)."""
     from types import SimpleNamespace
 
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        UniformTypeKVCacheSpecs,
-    )
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     device = torch.device("cuda")
     num_reqs = 3
@@ -616,21 +613,24 @@ def test_model_runner_df2t_compaction_wiring_moves_per_group():
 
     # Group 0 uses a real UniformTypeKVCacheSpecs (block_size must read
     # off a uniform-type group without unwrapping); group 1 a plain spec.
-    uniform0 = UniformTypeKVCacheSpecs.from_specs(
-        {
-            "l.0": FullAttentionSpec(
-                block_size=block_size, num_kv_heads=2, head_size=3, dtype="float32"
-            ),
-            "l.1": FullAttentionSpec(
-                block_size=block_size, num_kv_heads=2, head_size=3, dtype="float32"
-            ),
-        }
-    )
-    assert uniform0 is not None
     groups = [
         SimpleNamespace(
             layer_names=["l.0", "l.1"],
-            kv_cache_spec=uniform0,
+            block_size=block_size,
+            kv_cache_specs={
+                "l.0": AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=2,
+                    head_size=3,
+                    dtype="float32",
+                ),
+                "l.1": AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=2,
+                    head_size=3,
+                    dtype="float32",
+                ),
+            },
         ),
         SimpleNamespace(
             layer_names=["l.20"],

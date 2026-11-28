@@ -107,7 +107,10 @@ class TreeRecurrentLayers:
         for g, group in enumerate(kv_cache_groups):
             for name in group.layer_names:
                 if name in self.layers:
-                    self._groups[name] = (g, group.kv_cache_spec.block_size)
+                    block_size = getattr(group, "block_size", None)
+                    if block_size is None:
+                        block_size = group.kv_cache_spec.block_size
+                    self._groups[name] = (g, block_size)
         missing = set(self.layers) - set(self._groups)
         assert not missing, f"stateful layers without a kv-cache group: {missing}"
 

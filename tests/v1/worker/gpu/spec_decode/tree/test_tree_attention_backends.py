@@ -50,6 +50,7 @@ def _spec_config():
         enable_adaptive_verification=False,
         parallel_drafting=False,
         draft_sample_method="probabilistic",
+        speculator_config=types.SimpleNamespace(parallel_drafting=False),
     )
 
 
@@ -237,7 +238,7 @@ def test_fa_tree_split_workspace_reserves_v_head_size(monkeypatch, qwen3_config_
     from vllm.v1.attention.backends.flash_attn import (
         FlashAttentionMetadataBuilder,
     )
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     captured: list[tuple[tuple[int, ...], torch.dtype]] = []
 
@@ -256,7 +257,7 @@ def test_fa_tree_split_workspace_reserves_v_head_size(monkeypatch, qwen3_config_
         max_num_batched_tokens=512,
     )
     vllm_config.speculative_config = _spec_config()
-    kv_spec = FullAttentionSpec(
+    kv_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=1,
         head_size=64,

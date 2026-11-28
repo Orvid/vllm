@@ -227,7 +227,7 @@ def test_flex_tree_mask_matches_manual_multi_request():
         query_start_loc.append(query_start_loc[-1] + qlen)
     num_tokens = query_start_loc[-1]
     request_lookup = torch.zeros(num_tokens, dtype=torch.int32)
-    for r, (_, _, b) in enumerate(specs):
+    for r, (_, _, _b) in enumerate(specs):
         request_lookup[query_start_loc[r] : query_start_loc[r + 1]] = r
 
     c_per_req = torch.tensor([c for c, _, _ in specs], dtype=torch.long)
@@ -358,7 +358,7 @@ def test_flex_tree_mask_hint_never_prunes_visible_blocks():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_flex_tree_mask_gates_attention(qwen3_config_path):
+def test_flex_tree_mask_gates_attention(qwen3_config_path, monkeypatch):
     """The tree mask actually gates a packed FlexAttention forward through the
     production builder path (``FlexAttentionMetadataBuilder.build`` with
     ``common.tree_verify``), not a test-side attach: the result matches SDPA
@@ -494,6 +494,14 @@ def test_flex_tree_mask_gates_attention(qwen3_config_path):
     ctx.fill(common.query_start_loc, num_reqs, parents_t, widths, widths.cpu().numpy())
     common.tree_verify = ctx
     common.positions = torch.cat(positions).to(device)
+
+    # No model is instantiated in this harness; the builder only needs the
+    # attention type to pick its mask path.
+    from vllm.v1.attention.backends import flex_attention as flex_module
+
+    monkeypatch.setattr(
+        flex_module, "get_attn_type_from_layers", lambda *_: AttentionType.DECODER
+    )
 
     kv_spec = create_standard_kv_cache_spec(vllm_config)
     with set_current_vllm_config(vllm_config):

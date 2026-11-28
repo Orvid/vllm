@@ -244,9 +244,33 @@ def _is_attention_like(spec: Any) -> bool:
     )
 
 
-def _layer_spec(group_spec: Any, name: str) -> Any:
-    specs = getattr(group_spec, "kv_cache_specs", None)
-    return specs[name] if specs else group_spec
+def _group_layer_specs(group: Any) -> dict[str, Any] | None:
+    specs = getattr(group, "kv_cache_specs", None)
+    if specs is not None:
+        return specs
+    spec = getattr(group, "kv_cache_spec", None)
+    return getattr(spec, "kv_cache_specs", None)
+
+
+def _group_block_size(group: Any) -> int | None:
+    block_size = getattr(group, "block_size", None)
+    if block_size is not None:
+        return block_size
+    return getattr(getattr(group, "kv_cache_spec", None), "block_size", None)
+
+
+def _group_is_mamba(group: Any) -> bool:
+    specs = _group_layer_specs(group)
+    if specs is None:
+        return isinstance(getattr(group, "kv_cache_spec", None), MambaSpec)
+    return any(isinstance(spec, MambaSpec) for spec in specs.values())
+
+
+def _layer_spec(group: Any, name: str) -> Any:
+    specs = _group_layer_specs(group)
+    if specs is not None and name in specs:
+        return specs[name]
+    return getattr(group, "kv_cache_spec", group)
 
 
 def tree_kv_segments(
@@ -456,18 +480,16 @@ class TreeKVCompaction:
         plan_groups: dict[tuple[int, int], int] = {}
         segments: list[tuple[int, Tensor, int, int, int]] = []
         for g, group in enumerate(kv_cache_groups):
-            if isinstance(group.kv_cache_spec, MambaSpec):
+            if _group_is_mamba(group):
                 # Recurrent state commits through its layers (TreeCommit).
                 continue
-            bs = getattr(group.kv_cache_spec, "block_size", None)
+            bs = _group_block_size(group)
             if bs is None:
                 raise ValueError(
                     "tree compaction needs a uniform block_size on every kv-cache group"
                 )
             for name in group.layer_names:
-                ratio = _slot_ratio(
-                    _layer_spec(group.kv_cache_spec, name), scratch_ratios
-                )
+                ratio = _slot_ratio(_layer_spec(group, name), scratch_ratios)
                 layer = views_by_name.get(name)
                 if layer is None or ratio == 0:
                     # (Compressed entries no accepted tree row completes stay
@@ -716,18 +738,16 @@ class TreeKVCompaction:
         max_el = 0
         plan_groups: set[tuple[int, int]] = set()
         for g, group in enumerate(kv_cache_groups):
-            if isinstance(group.kv_cache_spec, MambaSpec):
+            if _group_is_mamba(group):
                 continue
             for name in group.layer_names:
-                ratio = _slot_ratio(
-                    _layer_spec(group.kv_cache_spec, name), scratch_ratios
-                )
+                ratio = _slot_ratio(_layer_spec(group, name), scratch_ratios)
                 if ratio == 0:
                     continue
                 plan_groups.add((g, ratio))
                 runs = layer_segments.get(name)
                 if runs is None:
-                    spec = _layer_spec(group.kv_cache_spec, name)
+                    spec = _layer_spec(group, name)
                     if not _is_attention_like(spec):
                         continue
                     runs = _spec_segments(spec, head_major)
