@@ -477,3 +477,19 @@ def test_tree_speculator_dummy_path_runs_the_plain_drafter() -> None:
     # tree read should see no build.
     assert spec._last_built_rows == 0
     assert _latest_drafts(spec) is None
+
+
+def test_dspine_inherits_the_candidate_head_tree_seam():
+    """DSpine is a DFlash2 candidate head; it must keep tree support and its
+    own _prepare_candidates override, which the DFlash2 tree seam calls."""
+    from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+        DFlash2Speculator,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dspine.speculator import DSpineSpeculator
+
+    assert DSpineSpeculator.supports_tree_proposals
+    assert issubclass(DSpineSpeculator, DFlash2Speculator)
+    assert (
+        DSpineSpeculator._prepare_candidates
+        is not DFlash2Speculator._prepare_candidates
+    )
