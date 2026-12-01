@@ -1310,6 +1310,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
+                        tree_verify=self.tree_mgr.tree_ctx,
                     )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
