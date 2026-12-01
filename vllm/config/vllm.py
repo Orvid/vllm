@@ -778,6 +778,9 @@ class VllmConfig:
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
         """
+        speculative_config = self.speculative_config
+        if speculative_config is not None:
+            return 1 + speculative_config.num_draft_rows_per_req
         return 1 + self.num_speculative_tokens
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:

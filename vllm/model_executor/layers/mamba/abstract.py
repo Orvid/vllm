@@ -114,6 +114,9 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:
         return 0
+    spec = vllm_config.speculative_config
+    if spec is not None:
+        return spec.num_state_slots_per_spec_req
     return vllm_config.num_speculative_tokens
 
 

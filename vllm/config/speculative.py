@@ -2088,6 +2088,24 @@ class SpeculativeConfig:
         """
         return self.speculator_config.max_num_new_slots_for_drafting
 
+    @property
+    def num_draft_rows_per_req(self) -> int:
+        """Draft rows scheduled per decode request.
+
+        Chain drafters use their draft depth; alternative verification modes
+        may reserve a different width.
+        """
+        return self.num_speculative_tokens
+
+    @property
+    def num_state_slots_per_spec_req(self) -> int:
+        """Extra recurrent/conv state rows a speculative step needs per request.
+
+        Chain verification keeps a row per draft position; verification modes
+        that commit an accepted path after the fact hold no extra rows.
+        """
+        return self.num_speculative_tokens
+
     def use_dspark(self) -> bool:
         return self.method == "dspark"
 
