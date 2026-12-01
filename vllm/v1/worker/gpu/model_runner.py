@@ -1207,8 +1207,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
         tree_mgr = getattr(self, "tree_mgr", None)
-        if tree_mgr is not None and hasattr(self, "get_kv_cache_spec"):
-            tree_mgr.reserve_compaction(self.get_kv_cache_spec())
+        if tree_mgr is not None:
+            tree_mgr.reserve_compaction(self.get_kv_cache_layer_configs())
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config

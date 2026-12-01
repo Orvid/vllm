@@ -147,9 +147,10 @@ def tree_logprobs(
     # node's target row (``cu[r] + arena + 1``, or the anchor row 0).
     depth = torch.arange(sampled.shape[1], device=device).expand(num_reqs, -1)
     active = depth < ns[:, None]
-    row_offset = torch.where(
-        accepted_arenas[:num_reqs] >= 0, accepted_arenas[:num_reqs] + 1, 0
-    )
+    # ``accepted_arenas`` is sized by the tree node budget; this step's walk
+    # emits at most its widest tree.
+    arenas = accepted_arenas[:num_reqs, : sampled.shape[1]]
+    row_offset = torch.where(arenas >= 0, arenas + 1, 0)
     row_idx = (
         torch.tensor(cu_np[:num_reqs], dtype=torch.int64, device=device)[:, None]
         + row_offset
@@ -828,7 +829,7 @@ class TreeVerificationManager:
 
     # -- compaction -------------------------------------------------------------
 
-    def reserve_compaction(self, kv_cache_spec: Any) -> None:
+    def reserve_compaction(self, layer_configs: dict[str, Any]) -> None:
         """Reserve the tree compaction buffers inside the memory-profiling pass.
 
         ``TreeKVCompaction`` holds a persistent plan + scratch whose size is
@@ -840,9 +841,9 @@ class TreeVerificationManager:
         part of the profiled non-KV memory and the KV cache is shrunk
         accordingly. The real compactor reuses this storage (see
         ``init_kv_cache``), so no post-profile allocation ever happens.
-        Sizing comes from the KV cache group specs (no KV tensors exist yet),
-        mirrored exactly by :meth:`TreeKVCompaction.__init__`'s view-derived
-        layout.
+        Sizing comes from the KV cache layer configs and their groups (no KV
+        tensors exist yet), mirrored exactly by :meth:`TreeKVCompaction.__init__`'s
+        view-derived layout.
         """
         if self._tree_compaction_storage is not None:
             return
@@ -851,7 +852,7 @@ class TreeVerificationManager:
             return
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
-        kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
+        kv_cache_groups = get_kv_cache_groups(self.vllm_config, layer_configs)
         nodes_max = spec.tree_nodes_max
         layer_segments, scratch_ratios, _ = self.compaction_layout()
         nbytes = TreeKVCompaction.reserved_bytes(

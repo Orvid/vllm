@@ -50,7 +50,7 @@ def _seed_kv(views, group_specs, block_size, num_slots):
     on the wrong physical slot) is detectable by ``torch.equal``."""
     layer_idx = 0
     for grp in group_specs:
-        for name, h, d in grp:
+        for name, _h, _d in grp:
             if name not in views:
                 continue
             v = views[name]
