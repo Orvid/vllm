@@ -12,7 +12,6 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
-    get_current_vllm_config_or_none,
 )
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
@@ -525,15 +524,6 @@ class TritonAttentionImpl(AttentionImpl):
         else:
             self.sliding_window = (sliding_window - 1, 0)
         self.kv_cache_dtype = kv_cache_dtype
-        vllm_config = get_current_vllm_config_or_none()
-        if (
-            vllm_config is not None
-            and vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.use_tree()
-        ):
-            # Reject offending layers at construction; the unified forward
-            # used to check them on every tree step.
-            check_tree_attention_layer(self.sliding_window, self.alibi_slopes)
         if current_platform.is_cuda():
             cap = current_platform.get_device_capability()
             cap_str = cap.as_version_str() if cap is not None else "unknown"
@@ -616,6 +606,11 @@ class TritonAttentionImpl(AttentionImpl):
                     "tensor-descriptor path is XPU-only."
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
+
+    def check_tree_verify(self) -> None:
+        """Fail closed if this target layer cannot verify speculative
+        trees (called for target layers only)."""
+        check_tree_attention_layer(self.sliding_window, self.alibi_slopes)
 
     def forward(
         self,

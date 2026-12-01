@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import ClassVar
+
 import torch
 from torch import nn
 
@@ -13,6 +15,11 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
 class LiLiCorrSpeculator(DFlash2Speculator):
     _speculator_name = "LiLiCorr"
     _candidate_top_k_key = "lilicorr_candidate_topk"
+    # DFlash2's parallel-draft surface is inherited untouched (LiLiCorr only
+    # overrides load-time wiring and the candidate scorers), so the tree
+    # mixin composes and drives it; see the composition test in
+    # tests/v1/spec_decode/test_lilicorr.py.
+    supports_tree_proposals: ClassVar[bool] = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)

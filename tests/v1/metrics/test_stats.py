@@ -73,6 +73,41 @@ def test_verified_counters_differ_from_proposals(
         assert registry.get_sample_value(per_pos_name, labels) == expected
 
 
+@pytest.mark.parametrize("tree_budget", [3, 8])
+def test_per_pos_counters_cover_scheduled_tree_width(tree_budget: int):
+    """Tree verification schedules `tree_decode_width - 1` draft slots, which
+    can be narrower or wider than the drafter depth; the scheduler sizes its
+    per-position stats by that width, so the Prometheus counters must too."""
+    registry = CollectorRegistry()
+    config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=5,
+        tree_selection="df2t",
+        max_tree_depth=5,
+        tree_budget=tree_budget,
+    )
+    num_slots = config.speculator_config.num_scheduled_spec_tokens
+    assert num_slots != config.num_speculative_tokens
+    prom = SpecDecodingProm(
+        speculative_config=config,
+        registry=registry,
+        labelnames=["engine"],
+        per_engine_labelvalues={0: ["0"]},
+    )
+    stats = SpecDecodingStats.new(num_spec_tokens=num_slots)
+    stats.observe_draft_stats_per_req(
+        num_draft_tokens=num_slots,
+        num_verified_tokens=num_slots,
+        num_accepted_tokens=2,
+    )
+    prom.observe(stats)
+
+    per_pos_name = "vllm:spec_decode_num_verified_tokens_per_pos_total"
+    for pos in range(num_slots):
+        labels = {"engine": "0", "position": str(pos)}
+        assert registry.get_sample_value(per_pos_name, labels) == 1
+
+
 def test_adaptive_verified_budget_logging():
     stats = SpecDecodingStats.new(num_spec_tokens=5)
     stats.observe_draft_stats_per_req(

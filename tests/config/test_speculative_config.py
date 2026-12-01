@@ -79,6 +79,25 @@ def test_tree_accepts_drafter_without_candidate_head():
     """A plain DFlash drafter drives trees from each position's top-k."""
     cfg = _build(arch="DFlashDraftModel")
     assert cfg.use_tree()
+    assert cfg.tree_candidate_top_k == 8
+
+
+def test_tree_rejects_sequential_drafters():
+    """A non-tree-capable drafter passes config validation and fails at
+    speculator construction: the capability is declared on the drafter class
+    (``supports_tree_proposals``), not hard-coded in the config."""
+    from vllm.v1.worker.gpu.spec_decode.tree.speculator import (
+        tree_speculator_class,
+    )
+
+    class _SequentialDrafter:
+        pass
+
+    with pytest.raises(ValueError, match="in parallel"):
+        tree_speculator_class(_SequentialDrafter)
+    # The config itself accepts the method; the runtime construction gate is
+    # the sequence drafter's missing declaration.
+    _build(method="ngram", draft_model_config=None)
 
 
 def test_tree_rejects_tree_budget_over_ceiling():
@@ -142,4 +161,28 @@ def test_tree_decode_width_is_static_budget_not_ceiling():
     keeps the ceiling."""
     cfg = _build(tree_budget=16, max_tree_budget=64)
     assert cfg.tree_decode_width == 17
+    assert cfg.tree_lookahead == 65
+    assert cfg.speculator_config.num_scheduled_spec_tokens == 16
     assert cfg.max_num_new_slots_for_drafting == 64
+
+
+def test_tree_rejects_decode_context_parallelism():
+    """Tree verification indexes global tree rows; DCP's rank-local,
+    column-sharded indexer logits are not handled by the tree indexer."""
+    from types import SimpleNamespace
+
+    from vllm.config import VllmConfig
+
+    config = object.__new__(VllmConfig)
+    config.speculative_config = SimpleNamespace(use_tree=lambda: True)
+    config.cache_config = SimpleNamespace(mamba_cache_mode=None)
+    config.compilation_config = SimpleNamespace(cudagraph_mode=None)
+    config.model_config = SimpleNamespace(rswa_window=None, is_mm_prefix_lm=False)
+    config.parallel_config = SimpleNamespace(
+        use_ubatching=False,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=2,
+    )
+
+    with pytest.raises(ValueError, match="decode context parallelism"):
+        config._validate_tree_attention()

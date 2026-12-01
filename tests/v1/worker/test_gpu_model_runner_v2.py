@@ -322,6 +322,10 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.max_num_reqs = 1
     runner.max_num_tokens = 2
     runner.device = torch.device("cuda")
+    runner.tree_mgr = SimpleNamespace(
+        bind_attn_groups=lambda groups: None,
+        check_support=lambda draft_layers: None,
+    )
 
     raw_layer = CircularBufferManager.layer_config(
         AttentionSpec(block_size=8, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
