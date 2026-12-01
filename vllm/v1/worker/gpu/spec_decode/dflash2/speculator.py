@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import torch
 
@@ -198,6 +198,8 @@ class CandidateSampler:
 
 
 class DFlash2Speculator(DFlashSpeculator):
+    # Declares the drafter can be driven by tree verification.
+    supports_tree_proposals: ClassVar[bool] = True
     _speculator_name = "DFlash2"
     _candidate_top_k_key = "selector_top_k"
 
@@ -243,21 +245,23 @@ class DFlash2Speculator(DFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> CandidateHeadProposal:
-        """The candidate head's candidates and their transition scores. The
-        chain walk consumes the very same tensors, so nothing is recomputed
-        and no laziness is needed."""
-        model_output = self._run_model(
-            num_tokens_padded,
-            attn_metadata,
-            slot_mappings,
-            num_tokens_across_dp,
-            cudagraph_runtime_mode,
+        """The candidate head's candidates and their transition scores, for
+        tree selection. The chain walk consumes the very same tensors, so
+        nothing is recomputed and no laziness is needed."""
+        return CandidateHeadProposal(
+            *self._draft_tree_candidates(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
         )
-        candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
-        return CandidateHeadProposal(candidate_ids, scores)
 
     def _draft_sample(self, proposal: DraftProposal) -> None:
-        """The candidate walk tail over the proposal's head."""
+        """The candidate walk tail over the proposal's head (not used by tree
+        verification, which never calls this method)."""
         proposal = cast(CandidateHeadProposal, proposal)
         ids = proposal.ids
         scores = proposal.scores
@@ -281,6 +285,32 @@ class DFlash2Speculator(DFlashSpeculator):
                 self.sample_idx_mapping[:num_sample],
                 self.sample_col[:num_sample],
             )
+
+    def _draft_tree_candidates(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the drafter and return its per-position candidates.
+
+        Returns:
+            ``candidate_ids [R, S, K]`` (top-K tokens per draft position) and
+            ``scores [R, S, K, K]`` (predecessor-to-successor transition
+            logits), the input both the chain walk and tree selection consume.
+
+        """
+        model_output = self._run_model(
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+        return self._prepare_candidates(model_output, num_reqs)
 
     def _prepare_candidates(self, model_output, num_reqs):
         num_sample = num_reqs * self.num_speculative_steps

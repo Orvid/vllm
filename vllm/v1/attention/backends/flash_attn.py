@@ -1257,16 +1257,6 @@ class FlashAttentionImpl(AttentionImpl):
 
         self.attn_type = attn_type
         vllm_config = get_current_vllm_config_or_none()
-        if (
-            vllm_config is not None
-            and vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.use_tree()
-        ):
-            # Reject offending layers at construction; the tree split forward
-            # used to check them on every step.
-            check_tree_attention_layer(
-                self.sliding_window, self.alibi_slopes, windowed=False
-            )
         self.vllm_flash_attn_version = get_flash_attn_version(
             requires_alibi=alibi_slopes is not None,
             head_size=head_size,
@@ -1354,6 +1344,13 @@ class FlashAttentionImpl(AttentionImpl):
         # as contiguous, so FA4 skips its copy and its CuTe layout check then
         # rejects the zero stride.
         return canonicalize_singleton_dim_strides(scale.expand(shape))
+
+    def check_tree_verify(self) -> None:
+        """Fail closed if this target layer cannot verify speculative
+        trees (called for target layers only)."""
+        check_tree_attention_layer(
+            self.sliding_window, self.alibi_slopes, windowed=False
+        )
 
     def forward(
         self,
