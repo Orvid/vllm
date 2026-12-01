@@ -209,6 +209,11 @@ logger = init_logger(__name__)
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
+        spec = vllm_config.speculative_config
+        if spec is not None and getattr(spec, "use_tree", lambda: False)() is True:
+            raise NotImplementedError(
+                "tree speculative verification is not wired into the model runner yet"
+            )
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
