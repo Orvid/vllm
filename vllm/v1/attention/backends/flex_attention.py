@@ -479,11 +479,16 @@ class FlexAttentionMetadata:
             (is_valid, logical_q_idx, logical_kv_idx) = (
                 self._convert_physical_to_logical(self.doc_ids, q_idx, physical_kv_idx)
             )
-            # Pass the packed query index (not the batch index ``b``, always 0
-            # for the flattened paged batch) so a logical_mask_mod can look up
-            # per-request data via ``doc_ids``, as the R-SWA wrapper does.
+            # The tree mask is indexed by the packed query row; ordinary
+            # logical masks receive the batch index ``b`` (always 0 for the
+            # flattened paged batch), as before.
+            first = (
+                q_idx
+                if getattr(self.logical_mask_mod, "wants_physical_q", False)
+                else b
+            )
             return is_valid & self.logical_mask_mod(
-                q_idx, h, logical_q_idx, logical_kv_idx
+                first, h, logical_q_idx, logical_kv_idx
             )
 
         return final_mask_mod
@@ -1760,4 +1765,6 @@ def build_flex_tree_mask(
         )
         return context_or_anchor | treeless | node_visible
 
+    # The tree mask is indexed by the packed query row, not the batch index.
+    logical_mask_mod.wants_physical_q = True  # type: ignore[attr-defined]
     return logical_mask_mod, BlockSparsityHint(hint_fn)
