@@ -96,6 +96,54 @@ class DSparkMarkovHead(nn.Module):
         """Vocab-size transition bias from a Markov embedding ([B, r] -> [B, V])."""
         return logits_processor(self.markov_w2, markov_embed)
 
+    def transition_bias(
+        self,
+        prev_token_ids: torch.Tensor,
+        index: torch.Tensor,
+        scale: float = 1.0,
+    ) -> torch.Tensor:
+        """Transition bias from each previous token to each candidate.
+
+        Args:
+            prev_token_ids: ``[..., P]`` previous tokens (target vocab).
+            index: ``[..., C]`` candidate tokens (draft vocab).
+            scale: The logits-processor scale the bias is multiplied by.
+
+        Returns:
+            ``[..., P, C]`` bias, as the sequential head would add it.
+
+        """
+        embed = self.embed(prev_token_ids)
+        weight = self.gathered_weight(index, embed.dtype)
+        return scale * torch.matmul(embed, weight.transpose(-1, -2))
+
+    def gathered_weight(self, index: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Rows ``index`` (draft vocab, any shape) of the bias projection, as
+        ``[*index.shape, r]`` in ``dtype``."""
+        if self.markov_w2._retain_weight_for_gather and self.markov_w2.is_w4a16_nvfp4:
+            flat_index = index.reshape(-1)
+            packed_weight = self.markov_w2._nvfp4_weight_for_gather.index_select(
+                0, flat_index
+            )
+            weight_scale = self.markov_w2._nvfp4_weight_scale_for_gather.index_select(
+                0, flat_index
+            )
+            return dequantize_to_dtype(
+                packed_weight,
+                weight_scale,
+                self.markov_w2._nvfp4_weight_global_scale_for_gather,
+                dtype=dtype,
+                block_size=self.markov_w2._nvfp4_group_size_for_gather,
+                swizzle=False,
+            ).view(*index.shape, -1)
+        weight = self.markov_w2.weight[index]
+        if weight.dtype != dtype:
+            raise RuntimeError(
+                "Gathered Markov projection requires unquantized weights or "
+                "retained ModelOpt W4A16 NVFP4 weights."
+            )
+        return weight
+
     def apply_bias_gathered(
         self,
         markov_embed: torch.Tensor,
@@ -292,6 +340,12 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         if self.draft_id_to_target_id is None:
             return draft_ids
         return draft_ids + self.draft_id_to_target_id[draft_ids]
+
+    @property
+    def markov_head(self) -> DSparkMarkovHead:
+        """The sequential transition-bias head (see
+        ``DSparkMarkovHead.transition_bias``)."""
+        return self.model.markov_head
 
     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.embed(token_ids)

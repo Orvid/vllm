@@ -27,6 +27,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 (the same owners as verification), see `_sample_sequential_sharded`.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -46,8 +47,138 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.gpu.spec_decode.proposal import DraftProposal
 
 logger = init_logger(__name__)
+
+
+class DSparkProposal(DraftProposal):
+    """DSpark's draft positions: parallel backbone logits (draft vocab) plus
+    the sequential head's Markov bias from each position's predecessor token.
+
+    Args:
+        model: The DSpark draft model.
+        base_logits: ``[R, S, V_draft]`` backbone logits.
+        anchor_ids: ``[R]`` each request's anchor token (target vocab).
+        target_to_draft: ``[V]`` draft id of each target token (-1 = not in
+            the draft vocab), or None for a full-vocab draft.
+        draft_topk: Backbone tokens the sequential head re-ranks per position
+            (``dspark_draft_topk``), or None for the whole draft vocab.
+        hidden: ``[R, S, H]`` the backbone's hidden state per position.
+
+    """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        base_logits: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        target_to_draft: torch.Tensor | None,
+        draft_topk: int | None = None,
+        hidden: torch.Tensor | None = None,
+    ):
+        self._model = model
+        self._base = base_logits
+        self._hidden = hidden
+        self._anchor_ids = anchor_ids
+        self._target_to_draft = target_to_draft
+        self._draft_topk = draft_topk
+        self._base_logits_fn: Callable[[], torch.Tensor] | None = None
+
+    @classmethod
+    def lazy(
+        cls,
+        model: torch.nn.Module,
+        base_logits_fn: Callable[[], torch.Tensor],
+        anchor_ids: torch.Tensor,
+        target_to_draft: torch.Tensor | None,
+        draft_topk: int | None = None,
+        hidden: torch.Tensor | None = None,
+    ) -> "DSparkProposal":
+        """A proposal whose base logits are computed on first query, so the
+        plain chain tail (which recomputes them itself) never pays for the
+        head."""
+        proposal = cls(
+            model,
+            None,
+            anchor_ids,
+            target_to_draft,
+            draft_topk,
+            hidden,  # type: ignore[arg-type]
+        )
+        proposal._base_logits_fn = base_logits_fn
+        return proposal
+
+    @property
+    def _base_logits(self) -> torch.Tensor:
+        if self._base is None:
+            assert self._base_logits_fn is not None
+            self._base = self._base_logits_fn()
+        assert self._base is not None
+        return self._base
+
+    @property
+    def num_positions(self) -> int:
+        return self._base_logits.shape[1]
+
+    def marginal_logits(self) -> torch.Tensor | None:
+        """Backbone logits before the Markov bias, in target vocab."""
+        base = self._base_logits
+        if self._target_to_draft is None:
+            return base
+        logits = base.new_full(
+            (*base.shape[:2], self._target_to_draft.shape[0]), float("-inf")
+        )
+        cols = self._model.map_draft_to_target(
+            torch.arange(base.shape[-1], device=base.device)
+        )
+        return logits.index_copy_(-1, cols, base)
+
+    def candidates(self, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Each position's top ``k`` under the Markov head given the greedy
+        chain's previous token (the anchor first), as the chain sampler
+        drafts, so the greedy chain is always among them."""
+        base = self._base_logits
+        prev = self._anchor_ids
+        ids, values = [], []
+        for s in range(base.shape[1]):
+            cond = base[:, s] + self._model.markov_bias(self._model.markov_embed(prev))
+            if self._draft_topk is not None:
+                # The chain sampler only re-ranks the backbone's top tokens.
+                keep = base[:, s].topk(self._draft_topk, dim=-1).indices
+                cond = torch.full_like(cond, float("-inf")).scatter_(
+                    -1, keep, cond.gather(-1, keep)
+                )
+            v, draft_ids = cond.topk(k, dim=-1)
+            target_ids = self._model.map_draft_to_target(draft_ids)
+            ids.append(target_ids)
+            values.append(v)
+            prev = target_ids[:, 0]
+        return torch.stack(ids, dim=1), torch.stack(values, dim=1)
+
+    def conditional(self, ids: torch.Tensor) -> torch.Tensor | None:
+        base = self._base_logits
+        num_reqs, _, num_cands = ids.shape
+        t2d = self._target_to_draft
+        draft_ids = ids if t2d is None else t2d[ids]
+        in_vocab = draft_ids >= 0
+        draft_ids = draft_ids.clamp(min=0)
+        prev = torch.cat(
+            [
+                self._anchor_ids[:, None, None].expand(num_reqs, 1, num_cands),
+                ids[:, :-1],
+            ],
+            dim=1,
+        )
+        unary = base.gather(-1, draft_ids).float()
+        unary = torch.where(in_vocab, unary, float("-inf"))
+        head = self._model.markov_head
+        bias = head.transition_bias(
+            prev,
+            draft_ids,
+            scale=self._model.logits_processor.scale,
+        ).float()
+        return unary.unsqueeze(-2) + bias
 
 
 class DSparkSpeculator(DFlashSpeculator):
@@ -74,6 +205,10 @@ class DSparkSpeculator(DFlashSpeculator):
             * self.num_query_per_req
         )
 
+        # Draft id of each target token (-1 = absent) for a reduced draft
+        # vocab, so a proposal can score any target token; set in
+        # load_draft_model.
+        self._target_to_draft: torch.Tensor | None = None
         # Reduced-vocab probabilistic drafting only; set in load_draft_model.
         self._d2t_scatter_index: torch.Tensor | None = None
         self._draft_scatter_buf: torch.Tensor | None = None
@@ -147,6 +282,13 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
+        if model.draft_id_to_target_id is not None:
+            d2t = model.draft_id_to_target_id
+            draft_ids = torch.arange(d2t.shape[0], device=d2t.device)
+            self._target_to_draft = torch.full(
+                (self.vocab_size,), -1, dtype=torch.int64, device=d2t.device
+            )
+            self._target_to_draft[draft_ids + d2t] = draft_ids
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
         # logits by target id, so precompute the draft->target column map and a
         # scratch buffer to scatter logits into target vocab before sampling.
@@ -506,3 +648,40 @@ class DSparkSpeculator(DFlashSpeculator):
             self._sample_sequential_sharded(num_reqs, head_hidden)
         else:
             self._sample_sequential(num_reqs, head_hidden)
+
+    def _draft_forward(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> DSparkProposal:
+        """The parallel backbone pass, for a proposal consumer; the sequential
+        Markov head is applied to whatever edges the selector scores. The
+        backbone logits head runs on the proposal's first query, so the plain
+        chain tail never pays for it (the sampler recomputes its own)."""
+        head_hidden = self._run_model(
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+        num_sample = num_reqs * self.num_speculative_steps
+        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        anchor_ids = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+        shape = (num_reqs, self.num_speculative_steps, -1)
+
+        def base_logits_fn() -> torch.Tensor:
+            return self.model.compute_draft_logits(sample_hidden).view(shape)
+
+        return DSparkProposal.lazy(
+            self.model,
+            base_logits_fn,
+            anchor_ids,
+            self._target_to_draft,
+            self._draft_topk,
+            hidden=sample_hidden.view(shape),
+        )
