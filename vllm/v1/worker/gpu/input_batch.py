@@ -12,11 +12,15 @@ from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
+    from vllm.v1.attention.ops.tree_context import TreeVerifyContext
     from vllm.v1.worker.gpu.attn_utils import FastPrefillBatchMetadata
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
     from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
         AdmittedDraftCounts,
+    )
+    from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import (
+        TreeBatch,
     )
 
 
@@ -28,6 +32,9 @@ class InputBuffers:
 
         self.input_ids = torch.zeros(max_num_tokens, dtype=torch.int32, device=device)
         self.positions = torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
+        self.slot_positions = torch.zeros(
+            max_num_tokens, dtype=torch.int64, device=device
+        )
         self.is_padding = torch.zeros(max_num_tokens, dtype=torch.bool, device=device)
         self.query_start_loc = torch.zeros(
             max_num_reqs + 1, dtype=torch.int32, device=device
@@ -121,6 +128,17 @@ class InputBatch:
 
     # Set only on a PCP rank-local batch.
     pcp: "PCPBatchMetadata | None" = None
+
+    # [num_tokens_after_padding] only set for tree batches: the
+    # slot-position equivalent of ``positions`` (see ``prepare_tree_inputs``).
+    slot_positions: torch.Tensor | None = None
+
+    # The batch's trees as batched [num_reqs, W] device tensors, populated in
+    # prepare_inputs for the sample step; None for non-tree batches.
+    tree_batch: "TreeBatch | None" = None
+    # The batch's per-row tree structure (a ``TreeVerifyContext``, filled for
+    # this step) when it verifies trees, for tree-aware attention builders.
+    tree_verify: "TreeVerifyContext | None" = None
 
     # [num_reqs] prefilling rows that schedule one new prompt token (excluding
     # drafts) over existing context and so compute exactly like decodes.
@@ -511,6 +529,176 @@ def combine_sampled_and_draft_tokens(
         ),
     )
     return logits_indices
+
+
+@triton.jit
+def _prepare_tree_rows_kernel(
+    input_ids_ptr,
+    positions_ptr,
+    slot_positions_ptr,
+    last_sampled_ptr,
+    idx_mapping_ptr,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    prefill_len_ptr,
+    tok_ptr,  # [R, W] int64 per-request node token ids (arena order)
+    dep_ptr,  # [R, W] int64 per-request node depths
+    widths_ptr,  # [R] live node width per request (0 = treeless)
+    stride,  # row stride of tok/dep
+    MAX_NODE: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    n = tl.load(widths_ptr + r)
+    if n <= 0:
+        return
+    qe = tl.load(query_start_loc_ptr + r + 1)
+    bs = qe - (n + 1)
+    anchor = tl.load(positions_ptr + bs)
+    cols = tl.arange(0, MAX_NODE)
+    ok = cols < n
+    base = r * stride + cols
+    tok = tl.load(tok_ptr + base, mask=ok, other=0).to(tl.int32)
+    dep = tl.load(dep_ptr + base, mask=ok, other=0)
+    node_rows = bs + 1 + cols
+    tl.store(positions_ptr + node_rows, anchor + dep, mask=ok)
+    # Node arena == its column, so its block slot is C + 1 + column.
+    tl.store(slot_positions_ptr + node_rows, anchor + 1 + cols, mask=ok)
+    tl.store(slot_positions_ptr + bs, anchor)
+    st = tl.load(idx_mapping_ptr + r)
+    sl = tl.load(seq_lens_ptr + r)
+    pl = tl.load(prefill_len_ptr + st)
+    if sl > pl:
+        tl.store(input_ids_ptr + bs, tl.load(last_sampled_ptr + st))
+        tl.store(input_ids_ptr + node_rows, tok, mask=ok)
+
+
+def prepare_tree_inputs(
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    slot_positions: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    last_sampled_tokens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    prefill_len: torch.Tensor,
+    num_new_sampled_tokens: int = 1,
+    *,
+    tree_batch: tuple[torch.Tensor, ...],
+) -> None:
+    """Rewrite the verify-block rows of requests that carry a tree.
+
+    For every request whose tree is not None, the trailing ``1 + B`` token rows
+    (the verify block, spanning ``[query_end - num_logits, query_end)``) become
+    ``[anchor @ C] + [node i @ C + depth_i]``:
+      * ``input_ids``: the anchor (last sampled token) then node token ids in
+        arena order.
+      * ``positions``: ``C`` then ``C + depth_i`` (RoPE/depth semantics, so
+        siblings may share a position).
+      * ``slot_positions``: ``C`` then ``C + 1 + arena_i`` (consecutive; this
+        is what the block-table slot kernel translates, so sibling KV slots
+        stay distinct even when positions collide).
+      * ``logits_indices``: every row of the ``1 + B`` block (already written
+        by ``combine_sampled_and_draft_tokens`` with the same values; untouched
+        here).
+
+    ``positions[block_start]`` must already equal ``C`` (the request's
+    ``num_computed_tokens`` for a decode step), which ``prepare_pos_seq_lens``
+    guarantees. Requests with a None tree are left untouched.
+
+    The rewrite runs as one fixed-shape triton launch with per-request
+    masking (no per-request ``.item()`` scalar round-trips on the per-step
+    path). The scheduled width must equal
+    ``cu_num_logits[r+1] - cu_num_logits[r] - 1`` per tree request (the caller
+    asserts draft count vs tree width upstream); the kernel derives each
+    request's block start from that width.
+
+    Args:
+        input_ids: [num_tokens_after_padding] int32.
+        positions: [num_tokens_after_padding] int64 logical (RoPE) positions.
+        slot_positions: [num_tokens_after_padding] int64, fed to the block-table
+            slot kernel instead of ``positions`` for tree batches.
+        idx_mapping: [num_reqs] batch_idx -> req_state_idx.
+        last_sampled_tokens: [max_num_reqs] int32.
+        query_start_loc: [num_reqs + 1] int32.
+        seq_lens: [num_reqs] int32.
+        prefill_len: [max_num_reqs] int32.
+        num_new_sampled_tokens: anchor rows per request (1 for LLM).
+        tree_batch: required batched device tree tensors
+            ``(token_ids, depths, widths)`` (``[R, W]`` row-strided /
+            ``[R]``); node arenas are their column index.
+
+    """
+    num_reqs = idx_mapping.shape[0]
+    assert num_new_sampled_tokens == 1, "tree verify supports one anchor"
+    tok, dep, widths_t = tree_batch
+    assert tok.stride(0) == dep.stride(0) and tok.stride(1) == dep.stride(1) == 1
+    # ``logits_indices`` was already written with these exact values by
+    # combine_sampled_and_draft_tokens, so it is not rewritten.
+    _prepare_tree_rows_kernel[(num_reqs,)](
+        input_ids,
+        positions,
+        slot_positions,
+        last_sampled_tokens,
+        idx_mapping,
+        query_start_loc,
+        seq_lens,
+        prefill_len,
+        tok,
+        dep,
+        widths_t,
+        tok.stride(0),
+        MAX_NODE=triton.next_power_of_2(tok.shape[1]),
+    )
+
+
+@triton.jit
+def _tree_mrope_positions_kernel(
+    mrope_ptr,  # [num_dims, >= num_tokens]
+    mrope_stride,
+    positions_ptr,  # [>= num_tokens] tree-rewritten 1-D positions
+    query_start_loc_ptr,
+    widths_ptr,
+    NUM_DIMS: tl.constexpr,
+    MAX_NODE: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    n = tl.load(widths_ptr + r)
+    if n <= 0:
+        return
+    qe = tl.load(query_start_loc_ptr + r + 1)
+    bs = qe - (n + 1)
+    cols = tl.arange(0, MAX_NODE)
+    ok = cols < n
+    rows = bs + 1 + cols
+    depth = tl.load(positions_ptr + rows, mask=ok, other=0) - tl.load(
+        positions_ptr + bs
+    )
+    for j in tl.static_range(NUM_DIMS):
+        anchor = tl.load(mrope_ptr + j * mrope_stride + bs)
+        tl.store(mrope_ptr + j * mrope_stride + rows, anchor + depth, mask=ok)
+
+
+def prepare_tree_mrope_positions(
+    mrope_positions: torch.Tensor,
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    widths: torch.Tensor,
+    num_reqs: int,
+    max_width: int,
+) -> None:
+    """Give tree node rows their depth below the anchor in every M-RoPE
+    dimension (the ordinary decode fill numbers them as a chain)."""
+    if num_reqs == 0:
+        return
+    _tree_mrope_positions_kernel[(num_reqs,)](
+        mrope_positions,
+        mrope_positions.stride(0),
+        positions,
+        query_start_loc,
+        widths,
+        NUM_DIMS=mrope_positions.shape[0],
+        MAX_NODE=triton.next_power_of_2(max_width),
+    )
 
 
 @triton.jit

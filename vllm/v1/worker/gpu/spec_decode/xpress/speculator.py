@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -15,6 +15,10 @@ logger = init_logger(__name__)
 
 class XPressSpeculator(DFlashSpeculator):
     _speculator_name = "XPress"
+    # The Jacobi-refinement chain path overrides _generate_draft and has no
+    # per-position candidate seam, so the generic DFlash tree proposal would
+    # silently read the wrong rows. Reject trees until a real seam exists.
+    supports_tree_proposals: ClassVar[bool] = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)

@@ -722,6 +722,11 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if speculative_config is None:
             return 0
+        if getattr(speculative_config, "use_tree", lambda: False)() is True:
+            # Tree verification reserves the tree budget ceiling (``1 +
+            # max_tree_budget``), so a tree wider than the drafter depth stays
+            # expressible.
+            return speculative_config.tree_lookahead
         return speculative_config.speculator_config.num_lookahead_tokens
 
     @property
@@ -777,10 +782,17 @@ class VllmConfig:
         `num_speculative_tokens` and verifies the same `1 + n`. Deriving one
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
+
+        Tree verification is the exception: its decode graph is the uniform
+        static tree width ``1 + nodes_max`` (``tree_decode_width``), never the
+        drafter depth.
         """
         speculative_config = self.speculative_config
-        if speculative_config is not None:
-            return 1 + speculative_config.num_draft_rows_per_req
+        if (
+            speculative_config is not None
+            and getattr(speculative_config, "use_tree", lambda: False)() is True
+        ):
+            return speculative_config.tree_decode_width
         return 1 + self.num_speculative_tokens
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:
@@ -793,6 +805,11 @@ class VllmConfig:
         """
         max_num_seqs = self.scheduler_config.max_num_seqs
         speculative_config = self.speculative_config
+        if (
+            speculative_config is not None
+            and getattr(speculative_config, "use_tree", lambda: False)() is True
+        ):
+            return {decode_query_len: max_num_seqs}
         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
         if (
             speculative_config is None
@@ -1660,6 +1677,7 @@ class VllmConfig:
         # limit first.
         self._limit_max_model_len_to_draft()
         self.try_verify_and_update_config()
+        self._validate_tree_attention()
         self._reject_mismatched_float_kv_cache()
         self._resolve_and_verify_engram_config()
 
@@ -3491,6 +3509,79 @@ class VllmConfig:
                 "No IMEX channel: with the extensible KV cache, KV transfers within "
                 "a host (e.g. NIXL) fall back to TCP. Transfers across hosts use "
                 "RDMA."
+            )
+
+    def _validate_tree_attention(self) -> None:
+        """Reject tree verification on targets whose masks cannot compose
+        with the tree mask. Whether each attention backend can verify trees
+        is checked when the runner builds its attention groups."""
+        spec_config = self.speculative_config
+        if (
+            spec_config is None
+            or getattr(spec_config, "use_tree", lambda: False)() is not True
+        ):
+            return
+
+        if getattr(self.cache_config, "mamba_cache_mode", None) == "all":
+            # The tree commit stores block-end states ("align"); per-token
+            # state caching is not implemented for it.
+            raise ValueError(
+                "tree speculative verification supports mamba_cache_mode "
+                "'none' and 'align', not 'all'."
+            )
+
+        cudagraph_mode = getattr(self.compilation_config, "cudagraph_mode", None)
+        if cudagraph_mode is not None and cudagraph_mode.has_mode(CUDAGraphMode.FULL):
+            # A FULL decode graph captures attention, so it must bake the
+            # tree-verify path into its metadata; that capture support is not
+            # in yet. PIECEWISE and eager runs build each step's real metadata.
+            raise ValueError(
+                "speculative tree verification does not support FULL CUDA "
+                "graphs yet; run with enforce_eager=True or "
+                'cudagraph_mode="PIECEWISE".'
+            )
+
+        # Fail closed on targets whose mask the FlashAttention tree path
+        # cannot compose with the tree mask: the FA2/3 split has no
+        # window/R-SWA handling, so an R-SWA or mm-prefix (prefix-LM) target
+        # would silently run the verify WITHOUT the tree mask while causal is
+        # already False (tree siblings attend each other). Triton and Flex
+        # verify windowed trees by position; the MLA index-list backends
+        # carry their own window handling.
+        model_config = self.model_config
+        if (
+            model_config is not None
+            and getattr(model_config, "rswa_window", None) is not None
+        ):
+            raise ValueError(
+                "tree speculative verification is not supported on an R-SWA "
+                "attention target (rswa_window is set): the FlashAttention "
+                "tree-verify split cannot compose the tree mask with the "
+                "R-SWA mask, so the tree mask would be silently dropped while "
+                "causal is already False. Disable R-SWA for the tree-verified "
+                "target."
+            )
+        if model_config is not None and getattr(model_config, "is_mm_prefix_lm", False):
+            raise ValueError(
+                "tree speculative verification is not supported on an mm-prefix "
+                "(prefix-LM) multimodal target: the FlashAttention tree-verify "
+                "split cannot compose the tree mask with the mm-prefix mask, so "
+                "the tree mask would be silently dropped. Disable mm-prefix "
+                "attention for the tree-verified target."
+            )
+        if self.parallel_config.use_ubatching:
+            raise ValueError(
+                "dual batch overlap (microbatching) is not supported with "
+                "speculative tree verification."
+            )
+        if self.parallel_config.prefill_context_parallel_size > 1:
+            # TreeVerifyContext rows are global batch rows; PCP partitions the
+            # batch without slicing or re-basing the tree context, so the
+            # verify rows, the accepted-arenas relay and the compaction would
+            # address the wrong rank's requests.
+            raise ValueError(
+                "prefill context parallelism is not supported with "
+                "speculative tree verification."
             )
 
     def _validate_adaptive_verification(self) -> None:

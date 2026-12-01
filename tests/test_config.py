@@ -2980,6 +2980,49 @@ def test_tree_allows_async_scheduling(tmp_path: Path):
     assert cfg.scheduler_config.async_scheduling is True
 
 
+def test_tree_reserves_tree_budget_drafter_slots(tmp_path: Path):
+    """df2t drafts with the DFlash drafter, so the KL/lookahead reservation and
+    the draft-slot ceiling come from the TREE BUDGET (``1 + max_tree_budget``
+    / ``max_tree_budget``), never from ``num_speculative_tokens``. Buffering to
+    the ceiling is what lets a tree wider than the drafter block depth
+    (B > L) verify."""
+    parallel_config = ParallelConfig(distributed_executor_backend="uni")
+    speculative_config = _tree_speculative_config(tmp_path, parallel_config)
+    cfg = VllmConfig(
+        model_config=speculative_config.target_model_config,
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            is_encoder_decoder=False,
+        ),
+        parallel_config=parallel_config,
+        speculative_config=speculative_config,
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        ),
+    )
+    mtb = speculative_config.max_tree_budget
+    k = speculative_config.num_speculative_tokens
+    assert cfg.num_lookahead_tokens == 1 + mtb
+    assert cfg.uniform_decode_query_len == 1 + mtb
+    assert speculative_config.max_num_new_slots_for_drafting == mtb
+    # The ceiling no longer tracks the drafter block depth.
+    assert mtb > k
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("target_ep", [False, True], ids=["ep-off", "ep-on"])
+@pytest.mark.parametrize(
+    ("method", "draft_is_moe"),
+    [
+        pytest.param("draft_model", False, id="dense-draft"),
+        pytest.param("eagle", False, id="eagle"),
+        pytest.param("eagle3", False, id="eagle3"),
+        pytest.param("draft_model", True, id="moe-draft"),
+        pytest.param("mtp", True, id="mtp"),
+        pytest.param("dspark", True, id="dspark"),
+    ],
+)
 def test_draft_inherits_ep_only_for_moe(
     tmp_path: Path,
     tp_size: int,

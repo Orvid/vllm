@@ -42,6 +42,14 @@ def init_speculator(
             f"must be a subclass of {BaseSpeculator.__module__}."
             f"{BaseSpeculator.__qualname__}."
         )
+    if getattr(speculative_config, "use_tree", lambda: False)():
+        # Tree verification composes onto the drafter: the drafter proposes
+        # candidates, the configured selection method shapes the tree.
+        from vllm.v1.worker.gpu.spec_decode.tree.speculator import (
+            tree_speculator_class,
+        )
+
+        speculator_cls = tree_speculator_class(speculator_cls)
     # BaseSpeculator doesn't define the constructor signature.
     factory = cast(Callable[..., "BaseSpeculator"], speculator_cls)
     if "req_states" in inspect.signature(factory).parameters:

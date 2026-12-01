@@ -88,14 +88,6 @@ class DSparkMarkovHead(nn.Module):
         """r-dim Markov embedding of `token_ids` ([B] -> [B, r])."""
         return self.markov_w1(token_ids)
 
-    def bias(
-        self,
-        markov_embed: torch.Tensor,
-        logits_processor: LogitsProcessor,
-    ) -> torch.Tensor:
-        """Vocab-size transition bias from a Markov embedding ([B, r] -> [B, V])."""
-        return logits_processor(self.markov_w2, markov_embed)
-
     def transition_bias(
         self,
         prev_token_ids: torch.Tensor,
@@ -116,6 +108,14 @@ class DSparkMarkovHead(nn.Module):
         embed = self.embed(prev_token_ids)
         weight = self.gathered_weight(index, embed.dtype)
         return scale * torch.matmul(embed, weight.transpose(-1, -2))
+
+    def bias(
+        self,
+        markov_embed: torch.Tensor,
+        logits_processor: LogitsProcessor,
+    ) -> torch.Tensor:
+        """Vocab-size transition bias from a Markov embedding ([B, r] -> [B, V])."""
+        return logits_processor(self.markov_w2, markov_embed)
 
     def gathered_weight(self, index: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         """Rows ``index`` (draft vocab, any shape) of the bias projection, as
@@ -158,51 +158,30 @@ class DSparkMarkovHead(nn.Module):
         positions. This method scatters the corrected candidate values into
         that dense buffer so the normal sampler sees the truncated proposal.
         """
-        if self.markov_w2._retain_weight_for_gather and self.markov_w2.is_w4a16_nvfp4:
+        if (
+            self.markov_w2._retain_weight_for_gather
+            and self.markov_w2.is_w4a16_nvfp4
             # Use the fast Triton kernel for W4A16 NVFP4 weights with BF16
             # activations on CUDA. FP16 activations, non-CUDA accelerators, and
             # CPU use the slower dequantize/scatter fallback below.
-            if (
-                current_platform.is_cuda()
-                and markov_embed.is_cuda
-                and markov_embed.dtype == torch.bfloat16
-                and values.dtype == torch.bfloat16
-                and logits.dtype == torch.bfloat16
-            ):
-                nvfp4_gathered_bias(
-                    markov_embed,
-                    self.markov_w2._nvfp4_weight_for_gather,
-                    self.markov_w2._nvfp4_weight_scale_for_gather,
-                    self.markov_w2._nvfp4_weight_global_scale_for_gather,
-                    values,
-                    index,
-                    logits,
-                    scale,
-                )
-                return logits
-
-            flat_index = index.reshape(-1)
-            packed_weight = self.markov_w2._nvfp4_weight_for_gather.index_select(
-                0, flat_index
-            )
-            weight_scale = self.markov_w2._nvfp4_weight_scale_for_gather.index_select(
-                0, flat_index
-            )
-            weight = dequantize_to_dtype(
-                packed_weight,
-                weight_scale,
+            and current_platform.is_cuda()
+            and markov_embed.is_cuda
+            and markov_embed.dtype == torch.bfloat16
+            and values.dtype == torch.bfloat16
+            and logits.dtype == torch.bfloat16
+        ):
+            nvfp4_gathered_bias(
+                markov_embed,
+                self.markov_w2._nvfp4_weight_for_gather,
+                self.markov_w2._nvfp4_weight_scale_for_gather,
                 self.markov_w2._nvfp4_weight_global_scale_for_gather,
-                dtype=markov_embed.dtype,
-                block_size=self.markov_w2._nvfp4_group_size_for_gather,
-                swizzle=False,
-            ).view(*index.shape, -1)
-        else:
-            weight = self.markov_w2.weight[index]
-            if weight.dtype != markov_embed.dtype:
-                raise RuntimeError(
-                    "Gathered Markov projection requires unquantized weights or "
-                    "retained ModelOpt W4A16 NVFP4 weights."
-                )
+                values,
+                index,
+                logits,
+                scale,
+            )
+            return logits
+        weight = self.gathered_weight(index, markov_embed.dtype)
         corrected = values.unsqueeze(-1).clone()
         corrected.baddbmm_(
             weight,

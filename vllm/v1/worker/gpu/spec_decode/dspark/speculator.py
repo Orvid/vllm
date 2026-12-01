@@ -28,7 +28,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 """
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -182,6 +182,8 @@ class DSparkProposal(DraftProposal):
 
 
 class DSparkSpeculator(DFlashSpeculator):
+    # Declares the drafter can be driven by tree verification.
+    supports_tree_proposals: ClassVar[bool] = True
     _speculator_name = "DSpark"
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -206,7 +208,7 @@ class DSparkSpeculator(DFlashSpeculator):
         )
 
         # Draft id of each target token (-1 = absent) for a reduced draft
-        # vocab, so a proposal can score any target token; set in
+        # vocab, so tree selection can score any target token; set in
         # load_draft_model.
         self._target_to_draft: torch.Tensor | None = None
         # Reduced-vocab probabilistic drafting only; set in load_draft_model.
@@ -658,7 +660,7 @@ class DSparkSpeculator(DFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> DSparkProposal:
-        """The parallel backbone pass, for a proposal consumer; the sequential
+        """The parallel backbone pass, for tree selection; the sequential
         Markov head is applied to whatever edges the selector scores. The
         backbone logits head runs on the proposal's first query, so the plain
         chain tail never pays for it (the sampler recomputes its own)."""

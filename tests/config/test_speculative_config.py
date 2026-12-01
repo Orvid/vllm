@@ -82,6 +82,24 @@ def test_tree_accepts_drafter_without_candidate_head():
     assert cfg.tree_candidate_top_k == 8
 
 
+def test_tree_rejects_sequential_drafters():
+    """A non-tree-capable drafter passes config validation and fails at
+    speculator construction: the capability is declared on the drafter class
+    (``supports_tree_proposals``), not hard-coded in the config."""
+    from vllm.v1.worker.gpu.spec_decode.tree.speculator import (
+        tree_speculator_class,
+    )
+
+    class _SequentialDrafter:
+        pass
+
+    with pytest.raises(ValueError, match="in parallel"):
+        tree_speculator_class(_SequentialDrafter)
+    # The config itself accepts the method; the runtime construction gate is
+    # the sequence drafter's missing declaration.
+    _build(method="ngram", draft_model_config=None)
+
+
 def test_tree_rejects_tree_budget_over_ceiling():
     with pytest.raises(ValueError, match="tree_budget"):
         _build(tree_budget=128)

@@ -21,7 +21,11 @@ import torch
 
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner, sort_batch_req_ids
+from vllm.v1.worker.gpu.model_runner import (
+    GPUModelRunner,
+    _resolve_decode_query_len,
+    sort_batch_req_ids,
+)
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 
@@ -308,4 +312,39 @@ def test_no_speculator_dispatches_on_query_length_alone():
     assert not offenders, (
         "these speculators classify a decode batch by query length alone; use "
         f"get_uniform_decode_token_count instead: {offenders}"
+    )
+
+
+def test_decode_query_len_uses_tree_width_and_sampled_tokens():
+    """The target verify decode width for tree verification is the static tree width
+    (``1 + nodes_max``), decoupled from ``num_speculative_steps``; other
+    methods keep ``steps + newly sampled tokens`` (zero for a diffusion
+    canvas)."""
+    df2t_cfg = SimpleNamespace(use_tree=lambda: True, tree_decode_width=65)
+    assert (
+        _resolve_decode_query_len(
+            df2t_cfg, num_speculative_steps=15, num_new_sampled_per_step=1
+        )
+        == 65
+    )
+    dflash_cfg = SimpleNamespace(use_tree=lambda: False)
+    assert (
+        _resolve_decode_query_len(
+            dflash_cfg, num_speculative_steps=15, num_new_sampled_per_step=1
+        )
+        == 16
+    )
+    assert (
+        _resolve_decode_query_len(
+            None, num_speculative_steps=7, num_new_sampled_per_step=1
+        )
+        == 8
+    )
+    # A diffusion canvas declares zero newly sampled tokens: the decode
+    # query stays the canvas length, not one token wider.
+    assert (
+        _resolve_decode_query_len(
+            None, num_speculative_steps=8, num_new_sampled_per_step=0
+        )
+        == 8
     )

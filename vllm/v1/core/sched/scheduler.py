@@ -343,6 +343,10 @@ class Scheduler(SchedulerInterface):
             )
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
+        if speculative_config is not None and speculative_config.use_tree():
+            # Tree verification reserves the static tree width per request,
+            # which can exceed the drafter block depth.
+            self.num_spec_tokens = speculative_config.num_draft_rows_per_req
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
         # after a prefix hit by recomputing its trailing tokens. One window
