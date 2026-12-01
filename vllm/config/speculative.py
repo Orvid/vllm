@@ -24,6 +24,7 @@ from vllm.config.utils import (
 )
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config, iter_rope_parameters
+from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.transformers_utils.repo_utils import get_subfolder_path
 from vllm.utils.import_utils import LazyLoader
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -107,6 +108,7 @@ MTPModelTypes = Literal[
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
 DSparkModelTypes = Literal["dspark"]
+TreeSelectionMethod = Literal["df2t"]
 EagleModelTypes = Literal[
     "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
 ]
@@ -131,6 +133,15 @@ _METHOD_SPECIFIC_OPTIONS = (
     "xpress_topc",
     "speculator_options",
 )
+
+# Minimum tree node budget when no asset-driven bound is configured.
+_DEFAULT_FLOOR = 1
+# In-tree compressed entries complete at node depths that are multiples of the
+# ratio; the deepest nodes a tree reaches are rarest, so ratios above this
+# rarely complete an entry inside a tree. Their boundaries are instead
+# guarded by ``tree_accept_depth_cap`` (the walk stops short of them), and
+# no per-node scratch reservation (r * (budget + 2) positions each) is made.
+_MAX_SCRATCH_RATIO = 8
 
 # RoPE types for which get_rope uses max_position_embeddings only to size the
 # cos_sin_cache, so raising it leaves the rotary frequencies unchanged. Others
@@ -629,6 +640,52 @@ class SpeculativeConfig:
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
 
+    # Tree speculative decoding.
+    tree_selection: TreeSelectionMethod | None = None
+    """Verify a draft TREE instead of a chain, and how to select it.
+
+    The drafter (``method``) proposes candidates per draft position; the
+    selection method turns them into a prefix tree of up to ``tree_budget``
+    nodes, which the target verifies in one forward and walks losslessly.
+    ``None`` verifies the drafter's chain.
+
+    - ``"df2t"``: lazy k-best expansion over the drafter's per-position
+      transition scores, emitting nodes best-first by path probability.
+    """
+    tree_budget: int | None = Field(default=None, ge=1)
+    """Policy node count B at s=1.0; also the static decode shape 1+B."""
+    max_tree_budget: int = Field(default=64, ge=1)
+    """Allocation ceiling: buffers, KV arena, ancestor-mask words.
+
+    Bounded by 64: the ancestor word is a single int64 bitmask per tree node
+    (one bit per node arena, ``1 << arena`` in the TreeBuilder), so a budget
+    above 64 needs a multi-word ancestor representation that this series does
+    not implement. ``_validate_tree`` rejects ``max_tree_budget > 64`` with a clear
+    error rather than overflowing the word at runtime."""
+    max_tree_depth: int | None = Field(default=None, ge=1)
+    """Tree depth cap; default the drafter's depth (num_speculative_tokens)."""
+    tree_s: float = Field(default=1.0, ge=0.25, le=4.0)
+    """Operator compute scale: nodes_max = clamp(round(s*policy), ...)."""
+    nodes_ceiling: int = Field(default=64, ge=1)
+    """Cap on nodes_max (deployment throughput/runtime knob)."""
+    tree_builder_num_warps: Literal[1, 2, 4, 8, 16] = 2
+    """Warps per request in the tree-builder kernel (a device-local tuning
+    knob)."""
+    adaptive_tree_width: bool = False
+    """Adaptive tree verification: each decode step verifies the first ``w``
+    nodes of every request's tree, with ``w`` picked from
+    ``tree_verify_widths`` to maximize expected accepted tokens per unit of
+    profiled step cost. Expected acceptance comes from the trees' node path
+    masses, calibrated online against the verifier's walk."""
+    tree_verify_widths: list[int] | None = None
+    """Candidate verify widths for ``adaptive_tree_width``, each captured as
+    its own uniform decode graph. ``nodes_max`` is always a candidate. Defaults
+    to 7, 15, 31 and 63 below ``nodes_max`` (verify blocks of 8 to 64 rows:
+    row-tiled kernels pad anything just past a power of two to the next)."""
+    tree_candidate_top_k: int = Field(default=8, ge=1, le=16)
+    """Candidates per draft position for drafters without a candidate head of
+    their own (top-k of each position's draft distribution)."""
+
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
     to only store the drafter's context K/V, which the decode instance reads:
@@ -767,6 +824,15 @@ class SpeculativeConfig:
         # state.
         factors["uses_aux_hidden_states"] = self.uses_aux_hidden_states
         factors["speculator"] = normalize_value(self.speculator_config.hash_factors())
+        if self.use_tree():
+            factors["tree"] = (
+                self.tree_selection,
+                self.tree_budget,
+                self.max_tree_budget,
+                self.max_tree_depth,
+                self.tree_s,
+                self.nodes_ceiling,
+            )
         if self.resolved_draft_num_redundant_experts is not None:
             factors["resolved_draft_num_redundant_experts"] = (
                 self.resolved_draft_num_redundant_experts
@@ -1514,12 +1580,22 @@ class SpeculativeConfig:
         config_cls = get_method_config_class(self)
         # A draft checkpoint may give num_speculative_tokens, so resolve its
         # default model even without it.
-        if self.model is None and (
+        if (
+            self.model is None
+            and self.use_tree()
+            and self.draft_model_config is not None
+        ):
+            # Tree verification may be constructed with a prebuilt draft config.
+            if self.draft_decode_context_parallel_size is None:
+                self.draft_decode_context_parallel_size = 1
+        elif self.model is None and (
             self.num_speculative_tokens is not None
             or issubclass(config_cls, DraftModelSpeculatorConfig)
         ):
             self.model = config_cls.default_model(self)
         config_cls.configure(self)
+        if self.use_tree():
+            self._validate_tree()
         # The draft checkpoint may have determined the speculator.
         config_cls = get_speculator_config_class(self)
 
@@ -2084,27 +2160,163 @@ class SpeculativeConfig:
         The scheduler budget already includes one query slot per decoding request.
         Only the autoregressive draft-model input needs one more: it retains one
         unsliced token. DFlash and DSpark draft in a separate query pass rather
-        than adding rows to the target batch.
+        than adding rows to the target batch. Tree verification reserves the
+        tree budget ``max_tree_budget``, which can exceed the drafter depth.
         """
+        if self.use_tree():
+            return self.max_tree_budget
         return self.speculator_config.max_num_new_slots_for_drafting
 
     @property
-    def num_draft_rows_per_req(self) -> int:
-        """Draft rows scheduled per decode request.
+    def tree_lookahead(self) -> int:
+        """Tree scheduler reservation / KV-arena ceiling: ``1 + max_tree_budget``.
 
-        Chain drafters use their draft depth; alternative verification modes
-        may reserve a different width.
+        Every tree request reserves this many KV slots past its scheduled
+        tokens (the ``num_lookahead_tokens`` the scheduler and warmup read),
+        independent of the drafter depth and of the per-request verify width.
+        0 for chain verification (whose lookahead derives from
+        ``num_speculative_tokens``).
         """
+        if not self.use_tree():
+            return 0
+        return 1 + self.max_tree_budget + self.tree_scratch_positions
+
+    @property
+    def tree_compress_ratios(self) -> tuple[int, ...]:
+        """The target's KV compression ratios (DeepSeek-V4 style compressed
+        attention: one cache entry per ``r`` positions), above 1, from the
+        target's own declaration (legacy ``compress_ratios`` or the
+        per-layer ``layer_types`` of upstream DeepSeek-V4 configs; see
+        ``vllm.transformers_utils.deepseek_v4_utils.get_compress_ratios``).
+        """
+        if self.target_model_config is None:
+            return ()
+        ratios = get_compress_ratios(self.target_model_config.hf_config)
+        return tuple(sorted({r for r in ratios if r > 1}))
+
+    @property
+    def tree_scratch_ratios(self) -> tuple[int, ...]:
+        """Compression ratios whose entries a tree can complete inside itself
+        and so keeps in per-node scratch entries. A tree rarely completes an
+        entry of a larger ratio; when one would, its walk stops short of the
+        completing depth (see ``tree_indexed.tree_accept_depth_cap``)."""
+        return tuple(r for r in self.tree_compress_ratios if r <= _MAX_SCRATCH_RATIO)
+
+    @property
+    def tree_scratch_positions(self) -> int:
+        """Positions past the verify block whose compressed entries hold the
+        in-tree entries: one entry per node, starting past the block."""
+        return max(
+            (r * (self.max_tree_budget + 2) for r in self.tree_scratch_ratios),
+            default=0,
+        )
+
+    @property
+    def tree_nodes_max(self) -> int:
+        """The tree node budget: the ``s``-scaled ``tree_budget`` clamped to
+        ``[floor, ceiling]`` (``tree_s`` is the operator compute scale; 1.0
+        reproduces ``tree_budget`` exactly). The single source for the verify
+        width, the decode shape and every allocation; 0 when trees are off.
+        """
+        if not self.use_tree():
+            return 0
+        budget = (
+            self.tree_budget if self.tree_budget is not None else self.max_tree_budget
+        )
+        return max(_DEFAULT_FLOOR, min(self.nodes_ceiling, round(self.tree_s * budget)))
+
+    @property
+    def tree_decode_width(self) -> int:
+        """Tree uniform decode-graph width: ``1 + tree_nodes_max``.
+
+        The target verify forward runs ``1 + nodes_max`` rows per tree
+        request, never derived from ``num_speculative_tokens``. 0 for chain
+        verification.
+        """
+        return 1 + self.tree_nodes_max if self.use_tree() else 0
+
+    @property
+    def tree_verify_width_ladder(self) -> list[int]:
+        """Ascending tree verify widths a decode step may use.
+
+        Just ``[nodes_max]`` unless ``adaptive_tree_width`` is on. Empty when
+        the tree is disabled.
+        """
+        if not self.use_tree():
+            return []
+        nodes_max = self.tree_nodes_max
+        if not self.adaptive_tree_width:
+            return [nodes_max]
+        widths = self.tree_verify_widths
+        if widths is None:
+            # The anchor plus 2^k - 1 nodes fills whole power-of-two row tiles;
+            # the drafter's depth verifies as many rows as its chain would
+            # (on MoE targets, where every row adds expert reads, the best
+            # width is often near it).
+            widths = [(1 << i) - 1 for i in range(2, 7)]
+            widths.append(self.num_speculative_tokens)
+        return sorted({w for w in widths if 1 <= w < nodes_max} | {nodes_max})
+
+    @property
+    def num_draft_rows_per_req(self) -> int:
+        """Per-request draft rows the scheduler schedules/pads each decode step.
+
+        The static tree width ``nodes_max`` under tree verification (a tree
+        can be wider than the drafter depth), else ``num_speculative_tokens``.
+        """
+        if self.use_tree():
+            return self.tree_decode_width - 1
         return self.num_speculative_tokens
 
     @property
     def num_state_slots_per_spec_req(self) -> int:
-        """Extra recurrent/conv state rows a speculative step needs per request.
+        """Per-request extra recurrent/conv state rows a speculative decode
+        step needs in the state caches.
 
-        Chain verification keeps a row per draft position; verification modes
-        that commit an accepted path after the fact hold no extra rows.
+        Chain verification keeps a row per draft position so the next step
+        can slide back to the accepted one (SSM and conv state both track
+        the chain); tree verification commits the accepted path exactly
+        after the walk, so its state holds no extra rows.
         """
-        return self.num_speculative_tokens
+        return 0 if self.use_tree() else self.num_speculative_tokens
+
+    def use_tree(self) -> bool:
+        """Whether drafts are verified as a tree (``tree_selection``)."""
+        return self.tree_selection is not None
+
+    def _validate_tree(self) -> None:
+        if self.num_speculative_tokens is None:
+            raise ValueError("tree verification requires num_speculative_tokens")
+        if self.tree_budget is None:
+            self.tree_budget = self.max_tree_budget
+        if self.tree_budget > self.max_tree_budget:
+            raise ValueError("tree_budget exceeds max_tree_budget")
+        if self.tree_verify_widths is not None and any(
+            w < 1 for w in self.tree_verify_widths
+        ):
+            raise ValueError(
+                f"tree_verify_widths must be positive, got {self.tree_verify_widths}"
+            )
+        if self.max_tree_budget > 64:
+            raise ValueError(
+                "max_tree_budget must be <= 64: the ancestor word is a "
+                "single int64 per node (one bit per node arena, a tree wider "
+                f"than 64 needs multi-word ancestor words); got "
+                f"max_tree_budget={self.max_tree_budget}. Lower "
+                "max_tree_budget to <= 64 or implement multi-word ancestor "
+                "words."
+            )
+        if self.nodes_ceiling > self.max_tree_budget:
+            raise ValueError(
+                "nodes_ceiling must not exceed max_tree_budget: "
+                f"{self.nodes_ceiling} > {self.max_tree_budget}"
+            )
+        if self.max_tree_depth is None:
+            # The drafter's declared max depth is its per-step draft count:
+            # the tree cannot accept deeper than the drafter drafts.
+            self.max_tree_depth = self.num_speculative_tokens
+        if self.max_tree_depth > self.num_speculative_tokens:
+            raise ValueError("max_tree_depth must be <= num_speculative_tokens")
 
     def use_dspark(self) -> bool:
         return self.method == "dspark"

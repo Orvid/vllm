@@ -2888,20 +2888,98 @@ def test_dflash_allows_async_scheduling(tmp_path: Path):
     assert cfg.scheduler_config.async_scheduling is True
 
 
-@pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("tp_size", [1, 2])
-@pytest.mark.parametrize("target_ep", [False, True], ids=["ep-off", "ep-on"])
-@pytest.mark.parametrize(
-    ("method", "draft_is_moe"),
-    [
-        pytest.param("draft_model", False, id="dense-draft"),
-        pytest.param("eagle", False, id="eagle"),
-        pytest.param("eagle3", False, id="eagle3"),
-        pytest.param("draft_model", True, id="moe-draft"),
-        pytest.param("mtp", True, id="mtp"),
-        pytest.param("dspark", True, id="dspark"),
-    ],
-)
+def _tree_speculative_config(tmp_path: Path, parallel_config) -> SpeculativeConfig:
+    """A tree-verification SpeculativeConfig over locally-written Qwen3 configs
+    (offline)."""
+    from transformers import LlamaConfig
+
+    common = dict(
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=256,
+        max_position_embeddings=2048,
+    )
+    target_path = tmp_path / "target"
+    draft_path = tmp_path / "draft"
+    _write_json(
+        target_path / "config.json",
+        LlamaConfig(architectures=["LlamaForCausalLM"], **common).to_dict(),
+    )
+    _write_json(
+        draft_path / "config.json",
+        dict(
+            common,
+            architectures=["DFlash2DraftModel"],
+            model_type="qwen3",
+            num_hidden_layers=1,
+            layer_types=["sliding_attention"],
+            sliding_window=128,
+            dflash_config=dict(
+                block_size=4,
+                mask_token_id=255,
+                target_layer_ids=[0],
+                conv_group_size=2,
+                conv_kernel_size=2,
+                selector_rank=8,
+                selector_top_k=4,
+            ),
+        ),
+    )
+    model_config = ModelConfig(
+        model=str(target_path), tokenizer_mode="skip", max_model_len=2048
+    )
+    return SpeculativeConfig(
+        method="dflash",
+        tree_selection="df2t",
+        model=str(draft_path),
+        num_speculative_tokens=3,
+        target_model_config=model_config,
+        target_parallel_config=parallel_config,
+    )
+
+
+def test_tree_allows_async_scheduling(tmp_path: Path):
+    """Tree verification is a supported async-scheduling mode and df2t
+    defaults to it (the tree is carried through the async/deferred path by
+    update_draft_token_ids_in_output); forcing it on must not raise."""
+    parallel_config = ParallelConfig(distributed_executor_backend="uni")
+    speculative_config = _tree_speculative_config(tmp_path, parallel_config)
+    model_config = speculative_config.target_model_config
+
+    cfg = VllmConfig(
+        model_config=model_config,
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            is_encoder_decoder=False,
+            async_scheduling=True,
+        ),
+        parallel_config=parallel_config,
+        speculative_config=speculative_config,
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        ),
+    )
+    assert cfg.scheduler_config.async_scheduling is True
+
+    # Without a scheduler-side request, the default is async anyway.
+    cfg = VllmConfig(
+        model_config=model_config,
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            is_encoder_decoder=False,
+        ),
+        parallel_config=parallel_config,
+        speculative_config=speculative_config,
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        ),
+    )
+    assert cfg.scheduler_config.async_scheduling is True
+
+
 def test_draft_inherits_ep_only_for_moe(
     tmp_path: Path,
     tp_size: int,
