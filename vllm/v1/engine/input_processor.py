@@ -130,6 +130,16 @@ class InputProcessor:
             build_custom_logits_processors_params_validator,
         )
 
+        spec = self.speculative_config
+        if spec is not None and spec.use_tree() and custom_logitsprocs:
+            # Custom processors are written for the chain layout (they read
+            # arena-order input_ids); under a tree they would silently get
+            # the wrong context, so a tree run rejects them at startup.
+            raise ValueError(
+                "speculative tree verification cannot be combined with "
+                "global custom logits processors; run without "
+                "tree_selection or without custom logits processors."
+            )
         return build_custom_logits_processors_params_validator(custom_logitsprocs)
 
     def resolve_watermarking(self, params: SamplingParams | BeamSearchParams) -> bool:
@@ -191,6 +201,17 @@ class InputProcessor:
                 )
 
             self.validate_logits_processors_params(params)
+            spec = self.speculative_config
+            if (
+                spec is not None
+                and spec.use_tree()
+                and params.structured_outputs is not None
+            ):
+                raise VLLMValidationError(
+                    "structured outputs are not supported with speculative "
+                    "tree verification yet",
+                    parameter="structured_outputs",
+                )
 
             if self.model_config.is_diffusion:
                 # Without --diffusion-config the served canvas is unknown here;

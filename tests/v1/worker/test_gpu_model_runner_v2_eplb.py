@@ -86,6 +86,8 @@ def _make_runner(**overrides: Any) -> Any:
         compilation_config=runner.compilation_config,
         load_config=runner.load_config,
         model_config=runner.model_config,
+        speculative_config=None,
+        uniform_decode_query_len=1,
     )
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
@@ -109,6 +111,24 @@ def _make_runner(**overrides: Any) -> Any:
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)
     runner.pooling_runner = None
     runner.execute_model_state = None
+    # load_model drives the tree manager's init hooks; a real (tree-less)
+    # manager satisfies them against the fake's config.
+    from vllm.v1.worker.gpu.spec_decode.tree.verification import (
+        TreeVerificationManager,
+    )
+
+    runner.tree_mgr = TreeVerificationManager(
+        vllm_config=runner.vllm_config,
+        max_num_reqs=runner.max_num_reqs,
+        max_num_tokens=runner.max_num_tokens,
+        max_model_len=2048,
+        vocab_size=0,
+        device=runner.device,
+        use_pp=False,
+        is_last_pp_rank=runner.is_last_pp_rank,
+        parallel_config=runner.parallel_config,
+        cache_config=SimpleNamespace(),
+    )
     for key, value in overrides.items():
         setattr(runner, key, value)
     spec_config = runner.speculative_config
@@ -245,6 +265,7 @@ def test_v2_load_model_registers_dspark_speculator_when_supported(monkeypatch):
         speculative_config=fake_speculative_config(
             method="dspark",
             draft_model_config=draft_model_config,
+            use_tree=lambda: False,
             prefill_context_kv_only=False,
         ),
         speculator=speculator,

@@ -2498,6 +2498,22 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
             )
+            if (
+                scheduled_spec_token_ids
+                and not generated_token_ids
+                and not output_is_stale
+                and self.num_sampled_tokens_per_step > 0
+            ):
+                # A V2 decode row with drafts always samples at least one
+                # token. An empty result is a worker bug; the scheduler cannot
+                # rewind the worker's position, so fail closed rather than
+                # carry a desynchronized request.
+                raise RuntimeError(
+                    f"request {req_id}: a speculative decode step scheduled "
+                    f"{len(scheduled_spec_token_ids)} drafts but returned no "
+                    "sampled token; the worker's state cannot be rewound from "
+                    "the scheduler."
+                )
             if (not output_is_stale and request.num_output_placeholder_steps > 0) and (
                 generated_token_ids or scheduled_spec_token_ids
             ):

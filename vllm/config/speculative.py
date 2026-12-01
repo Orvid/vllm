@@ -664,6 +664,10 @@ class SpeculativeConfig:
     tree_builder_num_warps: Literal[1, 2, 4, 8, 16] = 2
     """Warps per request in the tree-builder kernel (a device-local tuning
     knob)."""
+    tree_candidate_top_k: int = Field(default=8, ge=1, le=16)
+    """Candidates per draft position for drafters without a candidate head of
+    their own (top-k of each position's draft distribution)."""
+
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
     to only store the drafter's context K/V, which the decode instance reads:
@@ -2144,6 +2148,20 @@ class SpeculativeConfig:
         if self.use_tree():
             return self.max_tree_budget
         return self.speculator_config.max_num_new_slots_for_drafting
+
+    @property
+    def tree_lookahead(self) -> int:
+        """Tree scheduler reservation / KV-arena ceiling: ``1 + max_tree_budget``.
+
+        Every tree request reserves this many KV slots past its scheduled
+        tokens (the ``num_lookahead_tokens`` the scheduler and warmup read),
+        independent of the drafter depth and of the per-request verify width.
+        0 for chain verification (whose lookahead derives from
+        ``num_speculative_tokens``).
+        """
+        if not self.use_tree():
+            return 0
+        return 1 + self.max_tree_budget
 
     @property
     def tree_nodes_max(self) -> int:

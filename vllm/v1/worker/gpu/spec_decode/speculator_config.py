@@ -126,10 +126,15 @@ class SpeculatorConfig:
     @property
     @final
     def num_scheduled_spec_tokens(self) -> int:
-        """Spec tokens scheduled per step: `num_speculative_tokens`, or 0 with
-        `prefill_context_kv_only`."""
+        """Spec tokens scheduled per step.
+
+        Zero with `prefill_context_kv_only`; otherwise the static tree width
+        under tree verification (which can exceed the drafter depth), or
+        `num_speculative_tokens`."""
         if self.spec_config.prefill_context_kv_only:
             return 0
+        if self.spec_config.use_tree():
+            return self.spec_config.tree_decode_width - 1
         return self.num_speculative_tokens
 
     @property

@@ -52,6 +52,9 @@ def _run_dummy_batch(
         lora_config=None,
         maybe_dummy_run_with_lora=lambda *args, **kwargs: nullcontext(),
         execute_model=execute_model,
+        tree_mgr=SimpleNamespace(
+            tree_ctx=None, set_dummy_step_width=lambda uniform_query_len: None
+        ),
     )
 
     with pytest.raises(_StopDummyRun):

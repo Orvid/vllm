@@ -213,15 +213,6 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             kv_sharing_target_layer_name,
             sinks,
         )
-        vllm_config = get_current_vllm_config_or_none()
-        if (
-            vllm_config is not None
-            and vllm_config.speculative_config is not None
-            and vllm_config.speculative_config.use_tree()
-        ):
-            # Reject offending layers at construction; the unified forward
-            # used to check them on every tree step.
-            check_tree_attention_layer(self.sliding_window, self.alibi_slopes)
         logger.info_once(
             "Using aiter unified attention for RocmAiterUnifiedAttentionImpl"
         )
@@ -260,6 +251,11 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         kc = key_cache.reshape(nb, nkv, hd // x, bs, x)
         vc = value_cache.reshape(nb, nkv, bs // x, hd, x)
         return kc, vc
+
+    def check_tree_verify(self) -> None:
+        """Fail closed if this target layer cannot verify speculative
+        trees (called for target layers only)."""
+        check_tree_attention_layer(self.sliding_window, self.alibi_slopes)
 
     def forward(
         self,

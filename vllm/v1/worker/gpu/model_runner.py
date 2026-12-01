@@ -40,7 +40,7 @@ from vllm.compilation.wrapper import (
     compile_model_with_stock_torch,
     remove_bytecode_hooks,
 )
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
@@ -139,6 +139,8 @@ from vllm.v1.worker.gpu.input_batch import (
     post_update_num_computed_tokens,
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
+    prepare_tree_inputs,
+    prepare_tree_mrope_positions,
     set_dummy_context,
 )
 from vllm.v1.worker.gpu.kv_connector import (
@@ -182,6 +184,10 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     get_max_chunk_logits,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.tree.verification import (
+    TreeVerificationManager,
+    tree_ensure_staged,
+)
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
@@ -206,14 +212,29 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
+def _resolve_decode_query_len(
+    speculative_config: SpeculativeConfig | None,
+    num_speculative_steps: int,
+    num_new_sampled_per_step: int,
+) -> int:
+    """Resolve the per-request decode query width for the target forward.
+
+    Tree verification verifies the static tree width (``tree_decode_width =
+    1 + nodes_max``, the uniform decode-graph width, which can exceed the
+    drafter block depth); the reservation ceiling ``1 + max_tree_budget``
+    (``tree_lookahead``) is a separate buffer quantity and never the query
+    width. Every other path verifies one query per step plus the model
+    state's newly sampled tokens (a diffusion canvas declares zero, so its
+    decode query stays the canvas length), matching upstream.
+    """
+    if speculative_config is not None and speculative_config.use_tree():
+        return speculative_config.tree_decode_width
+    return num_speculative_steps + num_new_sampled_per_step
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
-        spec = vllm_config.speculative_config
-        if spec is not None and getattr(spec, "use_tree", lambda: False)() is True:
-            raise NotImplementedError(
-                "tree speculative verification is not wired into the model runner yet"
-            )
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
@@ -301,6 +322,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
         self.num_speculative_steps = vllm_config.num_speculative_tokens
+
         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
         use_dense_all_token_ids = (
             self.speculative_config is not None
@@ -317,6 +339,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             device=self.device,
             num_prefill_lookahead=num_prefill_lookahead,
             use_dense_all_token_ids=use_dense_all_token_ids,
+            # Tree verify carries tree_decode_width - 1 drafts per request (the tree
+            # width, which can exceed the drafter block depth); other methods
+            # carry num_speculative_steps.
+            num_draft_tokens=self._draft_carry_width(),
+        )
+
+        # Tree verification (structure, verifier, compaction, carry, adaptive
+        # width): all owned by the manager; the runner only calls its hooks.
+        self.tree_mgr = TreeVerificationManager(
+            vllm_config=self.vllm_config,
+            max_num_reqs=self.max_num_reqs,
+            max_num_tokens=self.max_num_tokens,
+            max_model_len=self.max_model_len,
+            vocab_size=self.vocab_size,
+            device=self.device,
+            use_pp=self.use_pp,
+            is_last_pp_rank=self.is_last_pp_rank,
+            parallel_config=self.parallel_config,
+            cache_config=self.cache_config,
         )
 
         # Speculative decoding.
@@ -326,6 +367,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.is_last_pp_rank:
                 self.speculator = init_speculator(
                     self.vllm_config, self.device, self.req_states
+                )
+                self.tree_mgr.bind(
+                    req_states=self.req_states, speculator=self.speculator
                 )
 
             self.use_aux_hidden_state_outputs = (
@@ -397,6 +441,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.req_states.max_model_len = max_model_len
         if self.speculator is not None:
             self.speculator.update_max_model_len(max_model_len)
+
+    def _draft_carry_width(self) -> int:
+        """Per-request draft-carry width (the drain slots the scheduler reads).
+
+        The static tree width under tree verification (which can exceed the
+        drafter block depth), from the speculator's scheduled-token hook;
+        ``num_speculative_steps`` without a speculator.
+        """
+        if self.speculative_config is not None:
+            return self.vllm_config.num_scheduled_spec_tokens
+        return self.num_speculative_steps
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         tasks: list[SupportedTask] = []
@@ -477,9 +532,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.positions_depend_on_encoder
             )
 
-        self.decode_query_len = (
-            self.num_speculative_steps
-            + self.model_state.num_new_sampled_tokens_per_step
+        self.decode_query_len = _resolve_decode_query_len(
+            self.speculative_config,
+            self.num_speculative_steps,
+            self.model_state.num_new_sampled_tokens_per_step,
+        )
+        self._decode_query_lens = self.tree_mgr.init_tree(
+            decode_query_len=self.decode_query_len,
+            draft_attn_layer_names=getattr(
+                self.speculator, "draft_attn_layer_names", set()
+            ),
+            static_forward_context=self.compilation_config.static_forward_context,
         )
 
         draft_logits = (
@@ -573,6 +636,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.vllm_config.watermark_config
                     ),
                 )
+                if self.speculative_config.use_tree():
+                    # Trees verify by traversal, not rejection: the manager
+                    # builds the verifier (sized by the tree node budget and
+                    # the longest possible accepted chain) and binds it to
+                    # the drafter, which conditions its next step on the
+                    # accepted chain.
+                    self.tree_mgr.init_verifier(self.speculative_config)
+            self.tree_mgr.bind(sampler=self.sampler)
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
                 self.device,
@@ -761,6 +832,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 draft_layer_names=draft_attn_layer_names,
                 no_attn_metadata_layer_names=no_attn_metadata_layer_names,
             )
+        self.tree_mgr.bind_attn_groups(self.attn_groups)
+        self.tree_mgr.check_support(draft_attn_layer_names or set())
         additional_attn_cg_support = self.model_state.get_additional_cg_support()
         attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
         # The speculator clears the flag at load time when the checkpoint has
@@ -793,6 +866,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
         )
+        self.tree_mgr.bind(block_tables=self.block_tables)
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
         self.ubatch_runner = maybe_build_ubatch_runner(
@@ -886,10 +960,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
+        self._kv_cache_views_by_name = {
+            name: cache
+            for name, cache in kv_caches_dict.items()
+            if cache.device == self.device
+        }
+        self.tree_mgr.init_kv_cache(
+            self.kv_cache_config, self._kv_cache_views_by_name, is_profiling
+        )
         self.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
             self.compilation_config.static_forward_context
         )
-
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
@@ -926,6 +1007,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_eplb: bool = False,
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
+        uniform_query_len: int | None = None,
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         **kwargs,
@@ -941,7 +1023,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Adjust the dummy token count only when the expanded draft batch
         # would exceed the token budget.
         num_reqs = min(num_tokens, self.max_num_reqs)
-        if uniform_decode:
+        tree_mgr = getattr(self, "tree_mgr", None)
+        if tree_mgr is not None:
+            tree_mgr.set_dummy_step_width(uniform_query_len)
+        if uniform_query_len is not None:
+            # A uniform decode at a query length other than decode_query_len
+            # (an adaptive tree verify width).
+            assert num_tokens % uniform_query_len == 0
+            num_reqs = num_tokens // uniform_query_len
+        elif uniform_decode:
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
         elif self.speculator is not None:
@@ -1103,6 +1193,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
+        tree_mgr = getattr(self, "tree_mgr", None)
+        if tree_mgr is not None:
+            tree_mgr.reserve_compaction(self.get_kv_cache_layer_configs())
         if self.vllm_config.aux_output_config.enabled:
             self.aux_output_connector = get_aux_output_connector(
                 self.model, self.vllm_config
@@ -1336,6 +1429,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            # A reused request-state slot must not serve its previous
+            # occupant's drafted tree.
+            self.tree_mgr.add_request(req_index)
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
@@ -1522,6 +1618,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         num_draft_tokens_per_req = None
+        slot_positions = None
+        tree_batch = None
         if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
@@ -1550,6 +1648,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
             cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.use_tree()
+            ):
+                # The trees drafted last step stay on device; each scheduled
+                # request's tree is as wide as its scheduled draft count.
+                tree_batch = self.tree_mgr.load_trees(
+                    req_ids, idx_mapping, idx_mapping_np, num_draft_tokens_per_req
+                )
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
@@ -1631,6 +1738,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_state.num_new_sampled_tokens_per_step,
         )
 
+        if tree_batch is not None:
+            # tree verify block: snapshot consecutive positions for slot
+            # mapping, then rewrite the block rows (see prepare_tree_inputs).
+            slot_positions = self.input_buffers.slot_positions[
+                :num_tokens_after_padding
+            ]
+            slot_positions.copy_(
+                self.input_buffers.positions[:num_tokens_after_padding]
+            )
+            prepare_tree_inputs(
+                self.input_buffers.input_ids[:num_tokens_after_padding],
+                self.input_buffers.positions[:num_tokens_after_padding],
+                slot_positions,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                tree_batch=(
+                    tree_batch.token_ids,
+                    tree_batch.depths,
+                    tree_batch.widths,
+                ),
+            )
+            if tree_batch is not None:
+                self.tree_mgr.prepare_tree(query_start_loc, num_reqs, tree_batch)
+
         fast_prefill = None
         if self.fast_prefill is not None:
             fast_prefill = self.fast_prefill.prepare(
@@ -1686,6 +1820,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_seq_len_np=batch_req_state.max_seq_len_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
+            slot_positions=slot_positions,
+            tree_batch=tree_batch,
+            tree_verify=self.tree_mgr.tree_ctx if tree_batch is not None else None,
             is_padding=is_padding,
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
@@ -1717,10 +1854,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         # Slot mappings: [num_kv_cache_groups, num_tokens_padded].
         # Kernel pads beyond num_tokens with PAD_SLOT_ID.
+        # tree batches map slots through slot_positions (arena-decoupled
+        # from RoPE positions); otherwise slots follow the positions directly.
+        positions = (
+            input_batch.slot_positions
+            if input_batch.slot_positions is not None
+            else input_batch.positions
+        )
         slot_mappings = self.block_tables.compute_slot_mappings(
             input_batch.idx_mapping,
             input_batch.query_start_loc,
-            input_batch.positions,
+            positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
         )
         return block_tables, slot_mappings
@@ -1793,8 +1937,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
+        elif input_batch.tree_batch is not None:
+            # Traversal verification of the drafted tree. The batch's tree
+            # comes from the manager's device-side store (the trees drafted
+            # last step, loaded into ``tree_batch`` above); the verifier reads
+            # only the target logits rows, never any drafter probability
+            # buffer.
+            assert self.speculative_config is not None
+            assert self.speculative_config.use_tree()
+            assert self.tree_mgr.tree_verifier is not None
+            sampler_output = self.tree_mgr.sample(logits, input_batch)
         else:
-            # Rejection sampling for spec decoding.
+            # Rejection sampling for spec decoding. A tree batch must always
+            # carry its tree: drafts without a stashed tree would reject
+            # against meaningless draft_logits (tree verification never writes them).
+            assert self.speculative_config is not None
+            tree_ensure_staged(
+                use_tree=self.speculative_config.use_tree(),
+                num_draft_tokens=input_batch.num_draft_tokens,
+                trees_staged=input_batch.tree_batch is not None,
+            )
             assert self.rejection_sampler is not None
             assert self.speculator is not None
             sampler_output = self.rejection_sampler(
@@ -1935,6 +2097,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        decode_lens = getattr(self, "_decode_query_lens", None)
+        if not isinstance(decode_lens, (set, frozenset, list, tuple, dict)):
+            decode_lens = {self.decode_query_len}
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1949,7 +2115,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_ubatching=(
                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
             ),
-            uniform_decode=uniform_tok_count == self.decode_query_len,
+            uniform_decode=uniform_tok_count in decode_lens,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
 
@@ -2137,6 +2303,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # values above.
             **self.model_state.prepare_inputs(input_batch, self.req_states),
         }
+        tree_batch = input_batch.tree_batch
+        mrope_positions = model_inputs["positions"]
+        if tree_batch is not None and mrope_positions is not input_batch.positions:
+            # Multi-dimensional (M-RoPE) positions were filled as a chain.
+            prepare_tree_mrope_positions(
+                mrope_positions,
+                input_batch.positions,
+                input_batch.query_start_loc,
+                tree_batch.widths,
+                input_batch.num_reqs,
+                tree_batch.token_ids.shape[1],
+            )
         if not self.is_first_pp_rank:
             # Update for non-first PP ranks.
             if not requires_raw_input_tokens(self.model):
@@ -2243,7 +2421,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states = None
             aux_hidden_states = None
             output_intermediate_tensors = model_output
-
         finished_req_ids = scheduler_output.finished_req_ids
         # Propose no drafts (K=0) when no DP rank's scheduled requests can use them.
         skip_drafts = (
@@ -2327,6 +2504,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Last rank: sample tokens
         assert hidden_states is not None
         draft_hidden_states = hidden_states
+        # The tree commit locates each stateful layer's state slots here.
+        self.tree_mgr.step_attn_metadata = attn_metadata
         if self.pcp_manager is not None:
             hidden_states, aux_hidden_states, input_batch = (
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
@@ -2469,9 +2648,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
+            # Tree verify keeps each request's tree on device beside its draft tokens
+            # (read by the next step's prepare_inputs).
             draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            spec = self.speculative_config
+            tree_packed = None
+            if spec is not None and spec.use_tree():
+                tree_packed = self.speculator.latest_tree_packed(  # type: ignore[union-attr]
+                    input_batch.num_reqs
+                )
+            if tree_packed is not None:
+                self.tree_mgr.store_trees(input_batch, tree_packed)
             self.draft_tokens_handler.set_draft_tokens(
-                input_batch, draft_tokens[:, :num_spec_tokens]
+                input_batch,
+                draft_tokens[:, :num_spec_tokens],
             )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:

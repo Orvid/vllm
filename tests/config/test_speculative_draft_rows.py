@@ -30,7 +30,9 @@ def test_uniform_decode_query_len_without_spec():
 def test_spec_state_slots_follow_replayssm():
     config = object.__new__(VllmConfig)
     config.cache_config = SimpleNamespace(use_replayssm=True)
-    config.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=3, use_tree=lambda: False
+    )
 
     assert config.num_spec_state_slots_per_req == 0
 
