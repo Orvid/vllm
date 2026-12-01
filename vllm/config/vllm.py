@@ -3530,17 +3530,6 @@ class VllmConfig:
                 "'none' and 'align', not 'all'."
             )
 
-        cudagraph_mode = getattr(self.compilation_config, "cudagraph_mode", None)
-        if cudagraph_mode is not None and cudagraph_mode.has_mode(CUDAGraphMode.FULL):
-            # A FULL decode graph captures attention, so it must bake the
-            # tree-verify path into its metadata; that capture support is not
-            # in yet. PIECEWISE and eager runs build each step's real metadata.
-            raise ValueError(
-                "speculative tree verification does not support FULL CUDA "
-                "graphs yet; run with enforce_eager=True or "
-                'cudagraph_mode="PIECEWISE".'
-            )
-
         # Fail closed on targets whose mask the FlashAttention tree path
         # cannot compose with the tree mask: the FA2/3 split has no
         # window/R-SWA handling, so an R-SWA or mm-prefix (prefix-LM) target

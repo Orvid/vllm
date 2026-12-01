@@ -523,6 +523,9 @@ def _make_capture_runner(
     runner.kv_cache_config = object()
     runner.use_aux_hidden_state_outputs = False
     runner.kv_connector = model_runner_module.NO_OP_KV_CONNECTOR
+    # capture_model publishes the persistent tree context into FULL captures;
+    # without trees it is None on the real runner.
+    runner.tree_mgr = SimpleNamespace(tree_ctx=None)
     return runner
 
 

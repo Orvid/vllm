@@ -53,6 +53,9 @@ def _create_vllm_config(
     mock_config.parallel_config = ParallelConfig()
     mock_config.speculative_config = None  # No speculative decoding
     mock_config.num_speculative_tokens = 0
+    # The dispatcher reads this VllmConfig property directly; spec'd mocks
+    # auto-return a MagicMock for it otherwise.
+    mock_config.uniform_decode_query_len = 1
     mock_config.use_cumem_cudagraph_pool = False
     mock_config.lora_config = None
     # Mimic the behavior of VllmConfig.__post_init__()
