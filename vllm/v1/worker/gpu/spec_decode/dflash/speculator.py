@@ -30,6 +30,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
+from vllm.v1.worker.gpu.spec_decode.proposal import DraftProposal
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
@@ -390,6 +391,28 @@ class DFlashSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
+        proposal = self._draft_forward(
+            num_reqs,
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+        self._draft_sample(proposal)
+
+    def _draft_forward(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> DraftProposal:
+        """The block's parallel denoising pass: each draft position's hidden
+        state, independent given the context. The chain sampler computes the
+        logits it needs itself, so none are computed here."""
         last_hidden_states = self._run_model(
             num_tokens_padded,
             attn_metadata,
@@ -398,7 +421,17 @@ class DFlashSpeculator(DraftModelSpeculator):
             cudagraph_runtime_mode,
         )
         num_sample = num_reqs * self.num_speculative_steps
-        sample_hidden_states = last_hidden_states[self.sample_indices[:num_sample]]
+        sample_hidden = last_hidden_states[self.sample_indices[:num_sample]]
+        shape = (num_reqs, self.num_speculative_steps, -1)
+        return DraftProposal(hidden=sample_hidden.view(shape))
+
+    def _draft_sample(self, proposal: DraftProposal) -> None:
+        """The chain-sampling tail over the proposal's hidden rows."""
+        hidden = proposal.position_hidden()
+        assert hidden is not None
+        num_reqs = hidden.shape[0]
+        num_sample = num_reqs * self.num_speculative_steps
+        sample_hidden_states = hidden.reshape(-1, hidden.shape[-1])
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
         draft_tokens = self.sample_draft(
