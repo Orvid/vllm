@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """What a parallel drafter knows about one step's draft positions.
 
-A drafter that proposes its whole block at once (``_draft_proposal``) hands the
-tree selection method a :class:`DraftProposal`; the selection method decides
-which candidates to take, which scores to ask for, and how to rank them, so
-drafters never shape the tree.
+A drafter that proposes its whole block at once hands the consumer a
+:class:`DraftProposal`; the consumer decides which candidates to take, which
+scores to ask for, and how to rank them, so drafters never shape the
+verification tree.
 
 Draft position ``s`` of request ``r`` follows position ``s - 1`` (the request's
 anchor token at ``s = 0``). Every query runs on the device without host syncs,
@@ -67,7 +67,7 @@ class LazyDraftProposal(DraftProposal):
 
     The chain-sampling tail never queries the proposal's logits (the sampler
     recomputes its own), so a drafter split into ``_draft_forward`` +
-    ``_draft_sample`` can defer the logits head to the tree selector without
+    ``_draft_sample`` can defer the logits head to a proposal consumer without
     paying for it on the plain path.
     """
 

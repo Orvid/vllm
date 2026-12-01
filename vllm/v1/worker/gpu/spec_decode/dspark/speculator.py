@@ -47,7 +47,7 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
-from vllm.v1.worker.gpu.spec_decode.tree.proposal import DraftProposal
+from vllm.v1.worker.gpu.spec_decode.proposal import DraftProposal
 
 logger = init_logger(__name__)
 

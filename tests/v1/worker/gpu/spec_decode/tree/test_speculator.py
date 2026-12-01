@@ -160,7 +160,7 @@ def test_plain_dflash_drafts_trees_from_its_position_distributions() -> None:
 
 
 def test_independent_proposal_offers_top_k_and_no_edge_term() -> None:
-    from vllm.v1.worker.gpu.spec_decode.tree.proposal import DraftProposal
+    from vllm.v1.worker.gpu.spec_decode.proposal import DraftProposal
 
     logits = torch.tensor([[[0.0, 3.0, 1.0, 2.0], [5.0, 4.0, 0.0, 1.0]]])
     proposal = DraftProposal(logits)
@@ -175,7 +175,7 @@ def test_independent_proposal_offers_top_k_and_no_edge_term() -> None:
 def test_selector_scores_independent_positions_by_their_own_logits() -> None:
     """With no edge term, every edge into a candidate carries the
     candidate's own logit."""
-    from vllm.v1.worker.gpu.spec_decode.tree.proposal import DraftProposal
+    from vllm.v1.worker.gpu.spec_decode.proposal import DraftProposal
     from vllm.v1.worker.gpu.spec_decode.tree.selection.df2t import TreeBuilder
 
     torch.manual_seed(0)

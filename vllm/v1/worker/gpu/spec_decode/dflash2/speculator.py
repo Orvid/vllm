@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
 )
-from vllm.v1.worker.gpu.spec_decode.tree.proposal import (
+from vllm.v1.worker.gpu.spec_decode.proposal import (
     CandidateHeadProposal,
     DraftProposal,
 )

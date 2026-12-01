@@ -890,7 +890,7 @@ def test_tree_speculator_composes_and_drafts(monkeypatch):
     real-checkpoint engine run stays on the model-suite hardware.
     """
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-    from vllm.v1.worker.gpu.spec_decode.tree.proposal import CandidateHeadProposal
+    from vllm.v1.worker.gpu.spec_decode.proposal import CandidateHeadProposal
     from vllm.v1.worker.gpu.spec_decode.tree.speculator import tree_speculator_class
 
     def init_base(self, config, device):

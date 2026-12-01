@@ -24,7 +24,7 @@ import torch
 from torch import Tensor
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.spec_decode.tree.proposal import DraftProposal
+from vllm.v1.worker.gpu.spec_decode.proposal import DraftProposal
 from vllm.v1.worker.gpu.spec_decode.tree.selection.layout import packed_row_width
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeDraft
 
