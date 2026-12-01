@@ -44,6 +44,12 @@ from vllm.v1.attention.ops.dcp import (
     dcp_a2a_lse_reduce,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.tree_attention import (
+    TREE_LOCAL_ROWS,
+    check_tree_attention_layer,
+    tree_local_attention,
+    tree_local_context_lens,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if is_flash_attn_varlen_func_available():
@@ -660,6 +666,17 @@ class FlashAttentionMetadata:
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
 
+    # Tree verify: no mask hook, so each tree request's verify is
+    # split (see ``vllm.v1.attention.ops.tree_attention``). ``tree_mask`` and
+    # ``tree_width`` come from the ``TreeVerifyContext``; ``tree_context_lens``
+    # is the context each tree request's rows attend unmasked;
+    # ``tree_needs_causal`` whether a request without a tree needs the causal
+    # kernel.
+    tree_mask: torch.Tensor | None = None
+    tree_width: torch.Tensor | None = None
+    tree_context_lens: torch.Tensor | None = None
+    tree_needs_causal: bool = False
+
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,
@@ -718,6 +735,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         else AttentionCGSupport.UNIFORM_BATCH
     )
     supports_update_block_table: bool = True
+    # Every flash-attention version verifies trees through the same split
+    # path (a causal pass and a context pass merged by log-sum-exp).
+    supports_tree_verify: ClassVar[bool] = True
 
     @classmethod
     def get_cudagraph_support(
@@ -806,6 +826,30 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             head_size=self.headdim,
             head_size_v=head_size_v,
         )
+        spec_config = vllm_config.speculative_config
+        self._tree_context_lens: torch.Tensor | None = None
+        if spec_config is not None and spec_config.use_tree():
+            self._tree_context_lens = torch.zeros(
+                vllm_config.scheduler_config.max_num_seqs,
+                dtype=torch.int32,
+                device=device,
+            )
+            # Size the tree split's merge buffer past every captured decode
+            # shape: an eager mixed step (a prefill chunk plus tree requests)
+            # can exceed the capture sizes, and workspace growth is forbidden
+            # once capture_model locks it. Reserve with the V head size: the
+            # merge buffer's last dim is the output's head_size_v, which can
+            # exceed the Q/K head dim.
+            current_workspace_manager().get_simultaneous(
+                (
+                    (
+                        vllm_config.scheduler_config.max_num_batched_tokens,
+                        self.num_heads_q,
+                        max(self.headdim, head_size_v or self.headdim),
+                    ),
+                    vllm_config.model_config.dtype,
+                ),
+            )
         self.aot_schedule = fa_version == 3
 
         if vllm_config.kernel_config.enable_jit_warmup and fa_version == 4:
@@ -826,6 +870,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
             kv_cache_spec.dcp_sharded
         )
+        if (
+            self.dcp_world_size > 1
+            and spec_config is not None
+            and spec_config.use_tree()
+        ):
+            raise NotImplementedError(
+                "FlashAttention tree verification does not support decode "
+                "context parallelism."
+            )
 
         # Fused draft decode reuses the captured metadata object across draft
         # steps. For DCP, build-time host-side decisions such as
@@ -1116,6 +1169,17 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             attn_metadata.rswa_window = self.rswa_window
             attn_metadata.rswa_window_tensor = self.persistent_rswa_window_tensor
 
+        tree = common_attn_metadata.tree_verify
+        if tree is not None and self._tree_context_lens is not None:
+            attn_metadata.tree_mask = tree.row_mask
+            attn_metadata.tree_width = tree.tree_width
+            attn_metadata.tree_context_lens = tree_local_context_lens(
+                self._tree_context_lens, query_start_loc, seq_lens, tree.tree_width
+            )
+            attn_metadata.tree_needs_causal = (
+                tree.has_treeless or max_query_len > TREE_LOCAL_ROWS
+            )
+
         return attn_metadata
 
     def update_block_table(
@@ -1193,6 +1257,16 @@ class FlashAttentionImpl(AttentionImpl):
 
         self.attn_type = attn_type
         vllm_config = get_current_vllm_config_or_none()
+        if (
+            vllm_config is not None
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.use_tree()
+        ):
+            # Reject offending layers at construction; the tree split forward
+            # used to check them on every step.
+            check_tree_attention_layer(
+                self.sliding_window, self.alibi_slopes, windowed=False
+            )
         self.vllm_flash_attn_version = get_flash_attn_version(
             requires_alibi=alibi_slopes is not None,
             head_size=head_size,
@@ -1410,6 +1484,21 @@ class FlashAttentionImpl(AttentionImpl):
                 v_descale=v_descale,
             )
             return output
+        elif attn_metadata.tree_mask is not None:
+            self._forward_tree_split(
+                layer,
+                query[:num_actual_tokens],
+                key,
+                value,
+                key_cache,
+                value_cache,
+                output[:num_actual_tokens],
+                attn_metadata,
+                q_descale=q_descale,
+                k_descale=k_descale,
+                v_descale=v_descale,
+            )
+            return output
         else:
             causal = attn_metadata.causal
             is_dynamic_causal = isinstance(causal, torch.Tensor)
@@ -1520,6 +1609,89 @@ class FlashAttentionImpl(AttentionImpl):
                 aux_tensors=rswa_aux or mm_aux,
             )
             return output
+
+    def _forward_tree_split(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor | None,
+        value: torch.Tensor | None,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+        q_descale: torch.Tensor | None,
+        k_descale: torch.Tensor | None,
+        v_descale: torch.Tensor | None,
+    ) -> None:
+        """Verify speculative trees without a mask hook: attend every row of
+        a tree request to the request's context unmasked, then attend it to
+        the request's own rows under the tree mask and merge the two. Other
+        requests run the causal kernel."""
+        if self.sinks is not None or key is None or value is None:
+            raise NotImplementedError(
+                "FlashAttention tree verification does not support attention "
+                "sinks or KV-sharing layers."
+            )
+        num_tokens = query.shape[0]
+        # The FA4 head-dim-256 kernel has no SplitKV: the split count selects
+        # a kernel, and only 1 exists for it.
+        num_splits = (
+            1
+            if self.vllm_flash_attn_version == 4 and self.headdim == 256
+            else attn_metadata.max_num_splits
+        )
+        common = dict(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            cu_seqlens_q=attn_metadata.query_start_loc,
+            max_seqlen_q=attn_metadata.max_query_len,
+            max_seqlen_k=attn_metadata.max_seq_len,
+            softmax_scale=self.scale,
+            block_table=attn_metadata.block_table,
+            softcap=self.logits_soft_cap,
+            fa_version=self.vllm_flash_attn_version,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            num_splits=num_splits,
+        )
+        if attn_metadata.tree_needs_causal:
+            # Requests without a tree run the causal kernel; the merge below
+            # leaves their rows alone.
+            flash_attn_varlen_func(
+                out=output,
+                seqused_k=attn_metadata.seq_lens,
+                causal=True,
+                scheduler_metadata=attn_metadata.scheduler_metadata,
+                **common,
+            )
+        (ctx_out,) = current_workspace_manager().get_simultaneous(
+            ((num_tokens, *output.shape[1:]), output.dtype)
+        )
+
+        _, ctx_lse = flash_attn_varlen_func(
+            out=ctx_out,
+            seqused_k=attn_metadata.tree_context_lens,
+            causal=False,
+            return_softmax_lse=True,
+            **common,
+        )
+        tree_local_attention(
+            output,
+            query,
+            key[:num_tokens],
+            value[:num_tokens],
+            ctx_out,
+            ctx_lse,
+            attn_metadata.tree_mask,
+            attn_metadata.query_start_loc,
+            attn_metadata.tree_width,
+            self.scale,
+            self.logits_soft_cap,
+            q_scale=layer._q_scale if query.dtype != key.dtype else None,
+        )
 
     def do_kv_cache_update(
         self,
