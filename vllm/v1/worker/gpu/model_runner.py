@@ -1331,6 +1331,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
                         torch.accelerator.empty_cache()
+                    if self.tree_mgr.tree_width_ctl is not None and not profile_only:
+                        ctl = self.tree_mgr.tree_width_ctl
+                        self.tree_mgr.profile_width_costs(
+                            ctl,
+                            lambda num_tokens, query_len, context_len: self._dummy_run(
+                                num_tokens,
+                                uniform_query_len=query_len,
+                                context_len=context_len,
+                            ),
+                            self.cudagraph_manager,
+                            lambda rows: self.model.compute_logits(rows).argmax(dim=-1),
+                        )
                     self.kv_connector.reset_capture_state()
 
             # Warmup activations stay cached on the capture streams, which
@@ -2069,6 +2081,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 return self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
+
+        if not dummy_run and isinstance(
+            getattr(self, "tree_mgr", None), TreeVerificationManager
+        ):
+            scheduler_output = self.tree_mgr.trim_verify_width(scheduler_output)
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)

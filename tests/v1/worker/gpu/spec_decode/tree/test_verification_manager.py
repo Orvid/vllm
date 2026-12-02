@@ -3,11 +3,12 @@
 """TreeVerificationManager: state ownership and the runner-facing hooks.
 
 The manager owns the tree-verify state the runner used to scatter across its
-fields: the device tree carry, the per-request flags and the walk-side
-objects. These tests pin that ownership (the runner's tree hooks delegate
-here) and the fail-closed lifecycle: a slot's stale tree is reset on
-``add_request``, drafts without a stashed tree raise in ``load_trees``, and
-the carry round-trips through ``store_trees`` / ``load_trees``.
+fields: the device tree carry, the per-request flags, the adaptive width
+bookkeeping and the walk-side objects. These tests pin that ownership (the
+runner's tree hooks delegate here) and the fail-closed lifecycle: a slot's
+stale tree is reset on ``add_request``, drafts without a stashed tree raise
+in ``load_trees``, and the carry round-trips through ``store_trees`` /
+``load_trees``.
 """
 
 from types import SimpleNamespace
@@ -68,11 +69,19 @@ def _tree(token: int = 7) -> TreeDraft:
 
 def test_manager_add_request_resets_the_slot():
     """A reused request-state slot must not serve its previous occupant's
-    tree."""
+    tree: the flag and the width controller are reset."""
     mgr = _manager()
     mgr.tree_valid[2] = True
+    ctl = SimpleNamespace(added=[])
+    mgr.tree_width_ctl = ctl  # type: ignore[assignment]
+
+    def add_request(slot):
+        ctl.added.append(slot)
+
+    ctl.add_request = add_request  # type: ignore[method-assign]
     mgr.add_request(2)
     assert not mgr.tree_valid[2]
+    assert ctl.added == [2]
 
 
 def test_manager_tree_carry_roundtrip():

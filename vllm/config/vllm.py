@@ -809,6 +809,11 @@ class VllmConfig:
             speculative_config is not None
             and getattr(speculative_config, "use_tree", lambda: False)() is True
         ):
+            if speculative_config.adaptive_tree_width:
+                return {
+                    width + 1: max_num_seqs
+                    for width in speculative_config.tree_verify_width_ladder
+                }
             return {decode_query_len: max_num_seqs}
         num_new_sampled_tokens = decode_query_len - self.num_speculative_tokens
         if (
