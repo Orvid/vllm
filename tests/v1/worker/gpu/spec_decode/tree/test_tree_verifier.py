@@ -98,8 +98,6 @@ def _reference_runs(
 
 def _fake_tree_batch(entries, device):
     """Build a TreeBatch from per-request SimpleNamespace drafts."""
-    import numpy as np
-
     n = len(entries)
     widths = np.array(
         [

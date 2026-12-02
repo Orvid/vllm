@@ -89,7 +89,14 @@ class StructuredOutputsWorker:
         current_stream.wait_stream(self.copy_stream)
 
         num_masks = bitmask.shape[0]
-        assert num_masks == len(mapping)
+        assert num_masks == len(mapping), (
+            "grammar bitmask rows do not match the logits mapping: "
+            f"{num_masks} rows, {len(mapping)} mapping entries, "
+            f"tree={input_batch.tree_batch is not None}, "
+            f"drafts={input_batch.num_draft_tokens}, stride={stride}, "
+            f"cu={input_batch.cu_num_logits_np.tolist()}, "
+            f"reqs={input_batch.req_ids}, grammar={grammar_req_ids}"
+        )
         vocab_size = logits.shape[-1]
         BLOCK_SIZE = GRAMMAR_BITMASK_BLOCK_SIZE
         grid = (num_masks, triton.cdiv(vocab_size, BLOCK_SIZE))
