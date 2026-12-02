@@ -19,6 +19,7 @@ class StructuredOutputsWorker:
         vocab_size: int,
         device: torch.device,
         mask_stride: int,
+        chain_mask_stride: int | None = None,
     ):
         self.logits_indices = torch.zeros(
             max_num_logits, dtype=torch.int32, device=device
@@ -28,7 +29,12 @@ class StructuredOutputsWorker:
         )
         self.device = device
         self.copy_stream = torch.cuda.Stream()
+        # Row stride of a tree verify batch (the graph's query width) and of a
+        # chain batch (the fixed block the bitmask builder writes per request).
         self.mask_stride = mask_stride
+        self.chain_mask_stride = (
+            mask_stride if chain_mask_stride is None else chain_mask_stride
+        )
 
     def apply_grammar_bitmask(
         self,
@@ -46,15 +52,28 @@ class StructuredOutputsWorker:
                 grammar_bitmask, out=self.grammar_bitmask[: grammar_bitmask.shape[0]]
             )
 
-        # Each grammar request owns `mask_stride` bitmask rows. Key them by
-        # (request, position); the kernel skips positions beyond the device
-        # cu_num_logits, which adaptive verification may trim.
+        # Each grammar request owns the bitmask rows of its target logits: a
+        # tree batches its anchor plus nodes, a chain its scheduled drafts.
+        # Key them by (request, position); the kernel skips positions beyond
+        # the device cu_num_logits, which adaptive verification may trim.
         req_id_to_idx = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
-        mapping = [
-            req_id_to_idx[req_id] * self.mask_stride + position
-            for req_id in grammar_req_ids
-            for position in range(self.mask_stride)
-        ]
+        if input_batch.tree_batch is not None:
+            stride = self.mask_stride
+            cu_np = input_batch.cu_num_logits_np
+            mapping = []
+            for req_id in grammar_req_ids:
+                req_idx = req_id_to_idx[req_id]
+                num_positions = int(cu_np[req_idx + 1] - cu_np[req_idx])
+                mapping.extend(
+                    req_idx * stride + position for position in range(num_positions)
+                )
+        else:
+            stride = self.chain_mask_stride
+            mapping = [
+                req_id_to_idx[req_id] * stride + position
+                for req_id in grammar_req_ids
+                for position in range(stride)
+            ]
 
         # Asynchronously copy the mapping to GPU.
         with torch.cuda.stream(self.copy_stream):
@@ -70,7 +89,14 @@ class StructuredOutputsWorker:
         current_stream.wait_stream(self.copy_stream)
 
         num_masks = bitmask.shape[0]
-        assert num_masks == len(mapping)
+        assert num_masks == len(mapping), (
+            "grammar bitmask rows do not match the logits mapping: "
+            f"{num_masks} rows, {len(mapping)} mapping entries, "
+            f"tree={input_batch.tree_batch is not None}, "
+            f"drafts={input_batch.num_draft_tokens}, stride={stride}, "
+            f"cu={input_batch.cu_num_logits_np.tolist()}, "
+            f"reqs={input_batch.req_ids}, grammar={grammar_req_ids}"
+        )
         vocab_size = logits.shape[-1]
         BLOCK_SIZE = GRAMMAR_BITMASK_BLOCK_SIZE
         grid = (num_masks, triton.cdiv(vocab_size, BLOCK_SIZE))
@@ -82,7 +108,7 @@ class StructuredOutputsWorker:
             bitmask,
             bitmask.stride(0),
             vocab_size,
-            MASK_STRIDE=self.mask_stride,
+            MASK_STRIDE=stride,
             BLOCK_SIZE=BLOCK_SIZE,
         )
 

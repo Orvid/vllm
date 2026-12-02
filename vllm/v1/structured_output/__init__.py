@@ -38,6 +38,37 @@ else:
 logger = init_logger(__name__)
 
 
+def _tree_node_chains(parents: list[int], req_tokens: list[int]) -> list[list[int]]:
+    """Per-node accepted-chain token paths (anchor-relative, depth order).
+
+    For request ``r``'s tree, ``chains[a]`` is the depth-order token list from
+    the anchor to node ``a`` (its ancestors plus itself): exactly the prefix a
+    chain decoder would have emitted for a draw at node ``a``'s target row —
+    and the grammar state that draw must be masked against. ``chains[a]`` is a
+    single token for a direct anchor child.
+
+    Args:
+        parents: per-node parent arena of the drafted tree (``-1`` = follows
+            the anchor/context).
+        req_tokens: the request's drafted tokens in arena order.
+
+    Returns:
+        One list of node-token paths per node.
+
+    """
+    n = min(len(parents), len(req_tokens))
+    chains: list[list[int]] = []
+    for a in range(n):
+        path: list[int] = []
+        p = parents[a]
+        while p >= 0:
+            path.append(p)
+            p = parents[p]
+        path.reverse()
+        chains.append([req_tokens[x] for x in path + [a]])
+    return chains
+
+
 class ConstraintBounds(NamedTuple):
     """Where tokens start being fed to the grammar and being masked."""
 
@@ -325,6 +356,18 @@ class StructuredOutputManager:
             input_ids.pop()
         return ConstraintBounds(constraint_start, constraint_start)
 
+    def _is_tree_request(self, request: "Request") -> bool:
+        """Whether this request's scheduled drafts are verified as trees.
+
+        Tree drafts are arena-ordered tree tokens, so the linear-chain grammar
+        checks must not treat them as a sequence: advancing the grammar
+        through arena order validates siblings as a sequence and can drop
+        valid on-chain tokens past a branch. The tree-aware bitmask enforces
+        the grammar per accepted-chain position (see ``grammar_bitmask``), so
+        the chain check is skipped while the request carries a tree.
+        """
+        return request.draft_parents is not None
+
     def trim_spec_tokens(self, request: "Request", spec_tokens: list[int]) -> list[int]:
         """Trim structured-output padding and grammar-invalid suffixes."""
         if not request.use_structured_output:
@@ -333,6 +376,8 @@ class StructuredOutputManager:
             return spec_tokens
 
         spec_tokens = strip_speculative_padding(spec_tokens)
+        if self._is_tree_request(request):
+            return spec_tokens
 
         grammar_start, _ = self._get_constraint_bounds(request, spec_tokens)
         if grammar_start >= len(spec_tokens):
@@ -355,15 +400,25 @@ class StructuredOutputManager:
         requests: dict[str, "Request"],
         structured_output_request_ids: list[str],
         scheduled_spec_decode_tokens: dict[str, list[int]],
+        scheduled_spec_parents: "dict[str, list[int]] | None" = None,
     ) -> "npt.NDArray[np.int32] | None":
         # Prepare the structured output bitmask for this batch.
         if not structured_output_request_ids:
             return None
 
         # Covers both speculative decoding and diffusion LLMs (canvas_length).
+        spec_config = self.vllm_config.speculative_config
         max_num_spec_tokens = self.vllm_config.num_speculative_tokens
         is_diffusion = self.vllm_config.model_config.is_diffusion
         mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
+        # A tree schedules one row per verify node, which can be wider than the
+        # drafter depth; size the bitmask buffer for the widest packed batch.
+        bitmask_depth = max_num_spec_tokens
+        if (
+            spec_config is not None
+            and getattr(spec_config, "use_tree", lambda: False)()
+        ):
+            bitmask_depth = max(bitmask_depth, spec_config.num_draft_rows_per_req)
 
         if self._grammar_bitmask is None:
             max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
@@ -373,7 +428,7 @@ class StructuredOutputManager:
             # one for each speculative position, and one more for the
             # bonus token / non-speculative token.
             self._grammar_bitmask = allocate_token_bitmask(
-                max_batch_size * (1 + max_num_spec_tokens), vocab_size
+                max_batch_size * (1 + bitmask_depth), vocab_size
             )
 
         # Generate a batched bitmask for all structured output requests.
@@ -420,7 +475,14 @@ class StructuredOutputManager:
         else:
             # Fallback to serial filling of bitmasks for small-batch-size cases
             for grammar_idx, req_id in enumerate(structured_output_request_ids):
-                base_index = grammar_idx * mask_stride
+                # A tree batch packs every request's rows (the anchor plus its
+                # scheduled drafts) with no fixed stride; other batches keep
+                # each request's fixed `mask_stride` block.
+                base_index = (
+                    cumulative_index
+                    if scheduled_spec_parents is not None
+                    else grammar_idx * mask_stride
+                )
                 request = requests[req_id]
                 structured_output_request = request.structured_output_request
 
@@ -435,13 +497,112 @@ class StructuredOutputManager:
                 grammar_start, constraint_start = self._get_constraint_bounds(
                     request, unpadded_tokens
                 )
+                spec_parents = (
+                    scheduled_spec_parents.get(req_id)
+                    if scheduled_spec_parents is not None
+                    else None
+                )
+                if spec_parents is not None:
+                    # tree: mask each verify row at the grammar state advanced
+                    # through that node's ACCEPTED CHAIN (ancestors plus
+                    # itself), computed by one DFS over the tree: advance the
+                    # FSM on entry, rollback on exit, so shared prefixes
+                    # advance once — O(nodes) transitions per step, not a
+                    # per-node root revalidation. Row 0 is the anchor (the
+                    # current grammar); row ``1 + a`` is node ``a``'s target
+                    # row, drawn after its accepted chain. A node whose chain
+                    # is not grammar-valid is masked at the last valid
+                    # ancestor's state, never a permissive row, so the
+                    # acceptance walk cannot take an invalid continuation; and
+                    # a reasoning end inside a tree path is handled like a
+                    # reasoning end mid-draft (per-node bounds below). The
+                    # anchor state is exact, keeping the steering consistent
+                    # with the post-verification ``accept_tokens`` gate.
+                    chains = _tree_node_chains(spec_parents, req_tokens)
+                    children: dict[int, list[int]] = {}
+                    for a, p in enumerate(spec_parents[: len(chains)]):
+                        children.setdefault(p, []).append(a)
+                    roots = children.pop(-1, [])
+                    # Per-node (grammar_start, constraint_start) over the
+                    # node's chain, mirroring the chain path: rows of chains
+                    # that have not reached their reasoning end get the
+                    # implicit-end masks only, and the anchor state stays
+                    # exact for the current position.
+                    node_bounds = [
+                        self._get_constraint_bounds(request, chain) for chain in chains
+                    ]
+                    masked_ids = self._masked_reasoning_ends(request)
+                    self._fill_bitmasks(
+                        (
+                            (
+                                grammar,
+                                cumulative_index,
+                                constraint_start == 0,
+                                () if constraint_start == 0 else masked_ids,
+                            ),
+                        )
+                    )
+                    advanced_flags: dict[int, bool] = {}
+
+                    def fill_node(
+                        a: int,
+                        apply: bool,
+                        row_base=cumulative_index,
+                        masked=masked_ids,
+                        g=grammar,
+                    ) -> None:
+                        self._fill_bitmasks(((g, row_base + 1 + a, apply, masked),))
+
+                    pending: list[tuple[int, str]] = [
+                        (a, "enter") for a in reversed(roots)
+                    ]
+                    while pending:
+                        a, phase = pending.pop()
+                        if phase == "exit":
+                            gs, _ = node_bounds[a]
+                            if gs <= len(chains[a]) - 1 and advanced_flags.pop(
+                                a, False
+                            ):
+                                grammar.rollback(1)
+                            continue
+                        path = chains[a]
+                        gs, cs = node_bounds[a]
+                        advanced = False
+                        if gs <= len(path) - 1:
+                            token = path[-1]
+                            # Check before advancing: a sibling proposing an
+                            # invalid token is routine under trees, and
+                            # accept_tokens logs an error for every rejection.
+                            if grammar.validate_tokens([token]):
+                                advanced = grammar.accept_tokens(req_id, [token])
+                        advanced_flags[a] = advanced
+                        # Reasoning-end masks only while the node's chain is
+                        # unconstrained, mirroring the chain path. A node past
+                        # the request's scheduled draft rows is skipped: a
+                        # wider tree (e.g. the schedule-time trim did not run)
+                        # must not write past the bitmask.
+                        if a < len(req_tokens):
+                            fill_node(
+                                a,
+                                cs <= len(path),
+                                masked=(masked_ids if cs else ()),
+                            )
+                        pending.append((a, "exit"))
+                        pending.extend(
+                            (c, "enter") for c in reversed(children.get(a, ()))
+                        )
+                    for a in range(len(chains), len(req_tokens)):
+                        fill_node(a, False)
+                    cumulative_index += 1 + len(req_tokens)
+                    continue
+
                 # Rows before constraint_start are still reasoning.
                 masked_ids = (
                     self._masked_reasoning_ends(request) if constraint_start else ()
                 )
                 # Diffusion LLMs don't sample a bonus token after the
                 # scheduled positions, so skip its bitmask in that case.
-                tokens_to_mask = (
+                tokens_to_mask = list(
                     chain(req_tokens, (-1,))
                     if not (is_diffusion and req_tokens)
                     else req_tokens
@@ -472,8 +633,15 @@ class StructuredOutputManager:
                 if state_advancements > 0:
                     grammar.rollback(state_advancements)
 
+                if scheduled_spec_parents is not None:
+                    cumulative_index += len(tokens_to_mask)
+
         bitmask_tensor = self._grammar_bitmask
         num_masks = len(structured_output_request_ids) * mask_stride
+        if scheduled_spec_parents is not None:
+            # Tree rows are filled per request as 1 + that request's tree, so
+            # the batch is exactly the cumulative index, not a fixed stride.
+            num_masks = cumulative_index
         if num_masks < bitmask_tensor.shape[0]:
             bitmask_tensor = bitmask_tensor[:num_masks]
 
