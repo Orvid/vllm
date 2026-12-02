@@ -22,6 +22,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.cost_model import StepCostTable
 
 
 def make_manager(
@@ -37,7 +38,10 @@ def make_manager(
         num_computed_tokens_np=np.ones(num_reqs, dtype=np.int32),
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
     )
-    manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
+    manager.cost_tables = (
+        StepCostTable(np.zeros(num_reqs + 1), ema_enabled=False),
+        StepCostTable(verify_cost_ms, ema_enabled=False),
+    )
     manager._max_total_logits = 1 << 30
     manager.num_bonus_tokens = 1
     return manager

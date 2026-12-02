@@ -166,6 +166,26 @@ class TreeSpeculatorMixin:
             )
         return self.tree_selector.packed[:num_reqs]
 
+    def tree_path_stats(self, num_reqs: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """This build's per-node path masses and depths (``[R, B]`` each) for
+        the adaptive width controller's expected-acceptance curves."""
+        selector = self.tree_selector
+        return selector.logp[:num_reqs], selector.depths[:num_reqs]
+
+    def profile_draft_ms(self, num_reqs: int, gpu_ms: Any) -> float:
+        """GPU time of the drafter's FULL graph for ``num_reqs`` (0 if the
+        drafter has no graph at that size)."""
+        manager = self.query_cudagraph_manager
+        if manager is None:
+            return 0.0
+        query_len = self.num_query_per_req
+        desc = manager.dispatch(
+            num_reqs, num_reqs * query_len, query_len, num_active_loras=0
+        )
+        if desc.cg_mode != CUDAGraphMode.FULL:
+            return 0.0
+        return gpu_ms(lambda: manager.run_fullgraph(desc))
+
     def _mark_draft_graph_built(self, rows: int) -> None:
         """Record the row count a replayed drafter graph just wrote."""
         self._last_built_rows = rows
