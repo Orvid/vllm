@@ -294,8 +294,7 @@ class DeepseekV4IndexerBackend(DeepseekV32IndexerBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         return (
-            current_platform.is_rocm()
-            or current_platform.is_xpu()
+            _dsv4_flattens_device_query_lens()
             or super().supports_device_cpu_query_lens_mismatch()
         )
 
@@ -960,10 +959,28 @@ def _supports_flattened_device_query_lens() -> bool:
     )
 
 
+def _dsv4_flattens_device_query_lens() -> bool:
+    """Platforms whose DeepSeek-V4 adaptive verification flattens each query
+    into a single-token row built from device decode lengths.
+
+    SM12x has no varlen DeepGEMM paged MQA logits, but its indexer decode
+    already uses the same flattened path ROCm and XPU use for adaptive
+    verification.
+    """
+    return (
+        current_platform.is_rocm()
+        or current_platform.is_xpu()
+        or (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        )
+    )
+
+
 def _supports_deepseek_v4_flattened_device_query_lens(vllm_config: VllmConfig) -> bool:
     model_config = vllm_config.model_config
     return (
-        (current_platform.is_rocm() or current_platform.is_xpu())
+        _dsv4_flattens_device_query_lens()
         and model_config is not None
         and (
             "DeepseekV4ForCausalLM" in model_config.architectures
