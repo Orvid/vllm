@@ -35,6 +35,7 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 # FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
@@ -162,6 +163,10 @@ class GDNAttentionMetadata:
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
 
+    # Tree verification: the verify batch's per-row tree structure, copied
+    # from the common metadata (the same persistent context every step).
+    tree_verify: "TreeVerifyContext | None" = None
+
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
@@ -215,11 +220,20 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             and checkpoint_alignment % FLASHINFER_GDN_CHECKPOINT_ALIGNMENT == 0
         )
 
-        if self.speculative_config:
-            assert self.speculative_config.num_speculative_tokens is not None
-            self.num_spec: int = self.speculative_config.num_speculative_tokens
-        else:
-            self.num_spec = 0
+        # Rows a verify request contributes beyond its anchor, and state slots
+        # per verify request. Chain verification keeps one slot per draft
+        # position; tree verification reads one committed slot and writes it
+        # only when the accepted path is committed after the walk.
+        self.num_spec = (
+            self.speculative_config.num_draft_rows_per_req
+            if self.speculative_config
+            else 0
+        )
+        self.num_state_slots = 1 + (
+            self.speculative_config.num_state_slots_per_spec_req
+            if self.speculative_config
+            else 0
+        )
         self.use_spec_decode: bool = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 
@@ -247,7 +261,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
 
         self.spec_state_indices_tensor: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs, self.num_spec + 1),
+            (self.decode_cudagraph_max_bs, self.num_state_slots),
             dtype=torch.int32,
             device=device,
         )
@@ -385,6 +399,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         num_accepted_tokens: torch.Tensor | None = None,
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
+        state_seq_lens: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
         m = common_attn_metadata
 
@@ -395,9 +410,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if aligned_state_indices is not None:
             block_table_tensor = aligned_state_indices[: m.num_reqs]
         else:
+            # Under tree verification a tree request's state covers only its
+            # committed tokens, not the verify block's rows.
             block_table_tensor = mamba_get_block_table_tensor(
                 m.block_table_tensor,
-                m.seq_lens,
+                m.seq_lens if state_seq_lens is None else state_seq_lens,
                 self.kv_cache_spec,
                 self.vllm_config.cache_config.enable_prefix_caching,
                 self.num_speculative_blocks,
@@ -514,7 +531,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 # Padded sequences trail the spec decodes, so slice them off
                 # rather than gather with the host mask (an H2D copy + a kernel).
                 spec_state_indices_tensor = block_table_tensor[
-                    :num_spec_decodes, : self.num_spec + 1
+                    :num_spec_decodes, : self.num_state_slots
                 ]
                 non_spec_state_indices_tensor = None
                 # Padded sequences are always at the back, so the first
@@ -535,7 +552,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_token_indx = index[num_non_spec_tokens:]
 
                 spec_state_indices_tensor = block_table_tensor[
-                    spec_sequence_masks_cpu, : self.num_spec + 1
+                    spec_sequence_masks_cpu, : self.num_state_slots
                 ]
                 non_spec_state_indices_tensor = block_table_tensor[
                     non_spec_sequence_masks_cpu, 0
@@ -799,6 +816,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             nums_dict=nums_dict,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
+            tree_verify=common_attn_metadata.tree_verify,
         )
         return attn_metadata
 

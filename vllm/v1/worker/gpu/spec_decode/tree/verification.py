@@ -5,8 +5,8 @@
 The model runner owns the decode pipeline; this manager owns everything about
 verifying drafted trees against the target: the per-step tree structure
 (``TreeVerifyContext``), the traversal ``TreeVerifier``, the accepted-KV
-compaction reservation and compactor, the device tree carry and the adaptive
-verify-width controller.
+compaction reservation and compactor, the device tree carry, the recurrent
+(mixer) commit and the adaptive verify-width controller.
 The runner's contact points are a handful of hooks (``add_request``,
 ``prepare_tree``, ``sample``, ``post_sample``, ``store_trees``/``load_trees``,
 ``trim_verify_width``, profiling and reservation), mirroring
@@ -53,6 +53,7 @@ from vllm.v1.worker.gpu.spec_decode.tree.compaction import (
     TreeKVCompaction,
     tree_kv_segments,
 )
+from vllm.v1.worker.gpu.spec_decode.tree.mixers import TreeRecurrentLayers
 from vllm.v1.worker.gpu.spec_decode.tree.tree_metadata import TreeBatch
 from vllm.v1.worker.gpu.spec_decode.tree.tree_verifier import TreeVerifier
 
@@ -354,8 +355,10 @@ class TreeVerificationManager:
         # may run at, and the width chooser.
         self.tree_width_ctl: TreeWidthController | None = None
         self.tree_step_pure = False
-        # The verify batch's per-row tree structure.
+        # The verify batch's per-row tree structure, and the target's
+        # stateful mixers, which commit accepted paths themselves.
         self.tree_ctx: TreeVerifyContext | None = None
+        self.tree_recurrent: TreeRecurrentLayers | None = None
 
     # -- construction phases -------------------------------------------------
 
@@ -385,7 +388,8 @@ class TreeVerificationManager:
     def check_support(self, draft_layers: set[str]) -> None:
         """Refuse tree verification when a target attention group could not
         keep tree rows apart: its builder must declare it can build
-        tree-correct metadata (``supports_tree_verify``)."""
+        tree-correct metadata (``supports_tree_verify``). Stateful mixers
+        commit through ``TreeRecurrentLayers`` instead."""
         spec = self.speculative_config
         if spec is None or not spec.use_tree():
             return
@@ -450,9 +454,13 @@ class TreeVerificationManager:
             if isinstance(layer, MambaBase) and name not in draft_attn_layer_names
         }
         if recurrent:
-            raise NotImplementedError(
-                "tree verification of recurrent (mamba/linear-attention) "
-                "targets is not supported"
+            self.tree_recurrent = TreeRecurrentLayers(
+                recurrent,
+                min(
+                    self.max_num_tokens,
+                    self.max_num_reqs * spec.tree_decode_width,
+                ),
+                self.device,
             )
         return decode_query_lens
 
@@ -482,6 +490,8 @@ class TreeVerificationManager:
         compactor carved out of the profiling-phase reservation."""
         self.kv_cache_config = kv_cache_config
         self._kv_cache_views_by_name = kv_views_by_name
+        if self.tree_recurrent is not None:
+            self.tree_recurrent.bind_kv_cache_groups(kv_cache_config.kv_cache_groups)
         if not is_profiling and self.speculative_config is not None:
             spec = self.speculative_config
             if spec.use_tree():
@@ -1075,6 +1085,21 @@ class TreeVerificationManager:
         # canonical C+depth slots so the next step's position-addressed attention
         # reads the accepted chain (not garbage).
         self.compact_tree_accepted_kv(input_batch)
+        if self.tree_recurrent is not None:
+            # Stateful mixers left tree requests' state untouched in the
+            # forward; advance it over each committed path now.
+            assert self.tree_ctx is not None and self.tree_verifier is not None
+            commit = self.tree_ctx.build_commit(
+                self.tree_verifier.accepted_arenas,
+                input_batch.query_start_loc,
+                input_batch.positions,
+            )
+            assert self.block_tables is not None
+            self.tree_recurrent.commit(
+                commit,
+                self.step_attn_metadata,
+                self.block_tables.input_block_tables,
+            )
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
         return SamplerOutput(
             sampled_token_ids=sampled,

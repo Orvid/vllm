@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm.v1.attention.ops.tree_context import TreeVerifyContext
+from vllm.v1.worker.gpu.spec_decode.tree.mixers import TreeRecurrentLayers
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -145,3 +146,32 @@ class _Recurrent:
 
     def tree_commit(self, commit, attn_metadata, block_table, block_size):
         self.commits.append((block_table, block_size))
+
+
+def test_recurrent_layers_get_stashes_and_their_groups_block_tables():
+    """Each stateful layer gets a stash, and its commit receives its own
+    kv-cache group's block table and state block size."""
+    from types import SimpleNamespace
+
+    layer = _Recurrent()
+    layer.commits = []
+    layers = TreeRecurrentLayers({"l0": layer}, max_rows=32, device=DEVICE)
+    assert layer.stash is not None
+    assert layer.stash.shape == (32, 8) and layer.stash.dtype == torch.bfloat16
+    groups = [
+        SimpleNamespace(layer_names=["attn"], kv_cache_spec=SimpleNamespace()),
+        SimpleNamespace(
+            layer_names=["l0"], kv_cache_spec=SimpleNamespace(block_size=16)
+        ),
+    ]
+    layers.bind_kv_cache_groups(groups)
+    tables = [torch.zeros(1), torch.ones(1)]
+    layers.commit(None, None, tables)  # type: ignore[arg-type]
+    assert layer.commits == [(tables[1], 16)]
+
+
+def test_stateful_layer_without_tree_support_fails_closed():
+    """A stateful mixer that cannot verify a tree would scan sibling branches
+    as one sequence; refuse to serve rather than return wrong tokens."""
+    with pytest.raises(ValueError, match="TreeRecurrentLayer"):
+        TreeRecurrentLayers({"l0": object()}, max_rows=4, device=DEVICE)

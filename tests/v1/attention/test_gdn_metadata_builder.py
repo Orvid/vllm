@@ -753,3 +753,35 @@ def test_plan_flashinfer_checkpoints_keeps_cp_without_unused_states():
     assert cu_starts == [0, 1, 2]
     assert rows == [0, 1]
     assert slots is None
+
+
+def test_mamba_num_speculative_blocks_tree_and_replayssm():
+    """Tree verification commits the accepted path after the walk, so it
+    reserves no per-draft-token state; ReplaySSM likewise keeps one checkpoint.
+    Without speculation the diffusion canvas length still applies."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.mamba.abstract import (
+        get_mamba_num_speculative_blocks,
+    )
+
+    no_spec = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False),
+        speculative_config=None,
+        num_speculative_tokens=8,
+    )
+    assert get_mamba_num_speculative_blocks(no_spec) == 8
+
+    tree = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False),
+        speculative_config=SimpleNamespace(num_state_slots_per_spec_req=0),
+        num_speculative_tokens=8,
+    )
+    assert get_mamba_num_speculative_blocks(tree) == 0
+
+    replay = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=True),
+        speculative_config=SimpleNamespace(num_state_slots_per_spec_req=2),
+        num_speculative_tokens=8,
+    )
+    assert get_mamba_num_speculative_blocks(replay) == 0
