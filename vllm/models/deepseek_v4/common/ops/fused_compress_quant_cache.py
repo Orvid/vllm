@@ -343,20 +343,6 @@ def _sparse_attn_norm_rope_store(
         + kv_block_idx.to(tl.int64) * KV_BLOCK_STRIDE
     )
     fp8_ptr = cache_block_ptr + kv_pos_in_block * TOKEN_STRIDE
-    if STORE_PLAIN_FP8:
-        # Round to bf16 first, as V4.1 does with its bf16 latent.
-        rope_store_plain_kv_row(
-            normed.to(tl.bfloat16).to(tl.float32),
-            position,
-            cos_sin_cache_ptr,
-            cos_sin_stride,
-            fp8_ptr.to(tl.pointer_type(k_cache_ptr.dtype.element_ty)),
-            fp8_scale_ptr,
-            COMPRESS_RATIO,
-            STORE_FP8=True,
-            FP8_MAX=PLAIN_FP8_MAX,
-        )
-        return
     scale_ptr = (
         cache_block_ptr
         + kv_cache_block_size * TOKEN_STRIDE
