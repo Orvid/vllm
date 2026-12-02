@@ -49,6 +49,11 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.shardq import ShardQSplit, build_shardq_split
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
+from vllm.v1.attention.ops.tree_indexed import (
+    apply_tree_compressed_slots,
+    apply_tree_row_seq_lens,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -741,6 +746,15 @@ class DeepseekV32IndexerMetadata:
     prefill: DeepseekV32IndexerPrefillMetadata | None = None
     positions: torch.Tensor | None = None
     block_table: torch.Tensor | None = None
+    # Speculative tree verification (decode rows): the batch's
+    # TreeVerifyContext, and what locating a tree row's in-tree compressed
+    # entries (its path's scratch entries) takes.
+    tree_verify: "TreeVerifyContext | None" = None
+    tree_max_nodes: int = 0
+    # Compression ratio of the entries kept in tree scratch (0 = none).
+    tree_scratch_ratio: int = 0
+    token_to_req: torch.Tensor | None = None
+    entry_block_table: torch.Tensor | None = None
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -1008,6 +1022,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # so this is None; its own split uses self.decode_threshold.
     reorder_batch_threshold: int | None = None
     requires_block_table_width = True
+    # Tree rows score their context's compressed entries plus their own
+    # path's in-tree entries (scratch), never their siblings'.
+    supports_tree_verify = True
 
     @classmethod
     def get_cudagraph_support(
@@ -1029,6 +1046,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+        # PCP with trees is rejected at config time (VllmConfig
+        # _validate_tree_attention): PCP partitions the batch without
+        # re-basing the tree context.
         # Whether a main MLA layer reads these indexers' top-k token-sharded.
         # Under DCP the MLA layer's gathered context plans them instead
         # (vllm.v1.attention.ops.dcp_shardq).
@@ -1076,8 +1096,32 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         next_n = self.num_speculative_tokens + 1
-        self.decode_threshold = next_n
+        spec_config = self.vllm_config.speculative_config
+        # The decode threshold is one anchor plus the per-request draft rows
+        # (the static tree width under tree verification; equal to next_n for
+        # chain methods), so a tree verify block is always a decode.
+        self.decode_threshold = (
+            max(next_n, 1 + spec_config.num_draft_rows_per_req)
+            if spec_config is not None
+            else next_n
+        )
         self.reorder_batch_threshold = None
+        self.tree_max_nodes = 0
+        self.tree_scratch_ratios: tuple[int, ...] = ()
+        if spec_config is not None and spec_config.use_tree():
+            # A tree verify block (anchor + nodes) is a decode: its rows get
+            # per-row lengths and candidates (flattened decode path).
+            self.tree_max_nodes = spec_config.num_draft_rows_per_req
+            self.tree_scratch_ratios = spec_config.tree_scratch_ratios
+        self.tree_token_to_req = (
+            torch.zeros(
+                scheduler_config.max_num_batched_tokens,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            if spec_config is not None and spec_config.use_tree()
+            else None
+        )
         self.use_flattening = _use_flattening(self.vllm_config)
         self.supports_varlen = _supports_varlen_paged_mqa_logits()
         logger.info_once(
@@ -1551,6 +1595,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 dcp_world_size=self.dcp_world_size,
                 cp_interleave=self.cp_kv_cache_interleave_size,
             )
+            if common_attn_metadata.tree_verify is not None:
+                apply_tree_compressed_slots(
+                    compressed_slot_mapping,
+                    common_attn_metadata.tree_verify,
+                    num_tokens,
+                    common_attn_metadata.positions,
+                    common_attn_metadata.token_to_req_indices(self.tree_token_to_req),
+                    block_table,
+                    self.kv_cache_spec.num_states,
+                    self.compress_ratio,
+                    self.tree_max_nodes,
+                    self.compress_ratio in self.tree_scratch_ratios,
+                )
             if self.pcp_world_size > 1:
                 compressed_slot_mapping = get_pcp_group().all_gather(
                     self.compressed_slot_mapping_buffer[:padded_num_tokens],
@@ -1771,6 +1828,20 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 and step_next_n_ok
             )
 
+            if common_attn_metadata.tree_verify is not None:
+                # Tree rows' lengths follow their depth (true position), so a
+                # row's candidates are its context's compressed entries plus
+                # its own path's in-tree ones (see sparse_attn_indexer).
+                assert not use_native or (seq_lens.dim() == 1 or write_is_uniform), (
+                    "speculative tree rows need per-row indexer lengths"
+                )
+                apply_tree_row_seq_lens(
+                    seq_lens.reshape(-1),
+                    common_attn_metadata.tree_verify,
+                    common_attn_metadata.positions,
+                    num_decode_tokens,
+                )
+
             if not self.supports_varlen:
                 global_seq_lens_for_decode = self._prepare_global_decode_seq_lens(
                     global_seq_lens=global_seq_lens_for_decode,
@@ -1914,6 +1985,19 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode=decode_metadata,
             block_table=common_attn_metadata.block_table_tensor,
         )
+        if common_attn_metadata.tree_verify is not None:
+            attn_metadata.tree_verify = common_attn_metadata.tree_verify
+            attn_metadata.tree_max_nodes = self.tree_max_nodes
+            if self.compress_ratio in self.tree_scratch_ratios:
+                attn_metadata.tree_scratch_ratio = self.compress_ratio
+            attn_metadata.positions = common_attn_metadata.positions
+            attn_metadata.token_to_req = common_attn_metadata.token_to_req_indices(
+                self.tree_token_to_req
+            )
+            # The per-request table: the decode branch rebound ``block_table``
+            # to a per-token table, and the tree kernel indexes blocks by
+            # request.
+            attn_metadata.entry_block_table = common_attn_metadata.block_table_tensor
 
         return attn_metadata
 

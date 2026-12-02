@@ -456,6 +456,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.embed(token_ids)
 
+    @property
+    def markov_head(self) -> DSparkMarkovHead:
+        """The sequential transition-bias head (see
+        ``DSparkMarkovHead.transition_bias``)."""
+        return self.model.markov_head
+
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
 

@@ -36,6 +36,7 @@ from vllm.v1.attention.backends.mla.compressor_utils import (
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.flashmla import FlashMLASchedMeta, get_mla_metadata
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
+from vllm.v1.attention.ops.tree_indexed import fill_tree_window_indices
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
@@ -457,6 +458,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
     reorder_batch_threshold: int | None = None
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = True
+    # Tree rows' decode index lists hold their context window and path.
+    supports_tree_verify: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -480,6 +483,13 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         # the prefill path and the decode/prefill split stays at the widest
         # decode.
         self.decode_threshold = max_decode_query_len(self.vllm_config)
+        if spec_config is not None:
+            # The widest decode is one anchor plus the per-request draft rows
+            # (same as the base for chain methods; the static tree width under
+            # tree verification). Tree rows take per-row index lists.
+            self.decode_threshold = max(
+                self.decode_threshold, 1 + spec_config.num_draft_rows_per_req
+            )
         self.reorder_batch_threshold = None
 
         hf_config = self.vllm_config.model_config.hf_config
@@ -671,6 +681,23 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     num_tokens=num_decode_tokens,
                     token_offset=0,
                 )
+                if common_attn_metadata.tree_verify is not None:
+                    # Tree nodes see their context window and their path,
+                    # not the rows before them.
+                    fill_tree_window_indices(
+                        decode_swa_indices,
+                        self.decode_swa_lens,
+                        common_attn_metadata.tree_verify,
+                        num_decode_tokens,
+                        slot_mapping,
+                        query_start_loc,
+                        seq_lens,
+                        token_to_req_indices,
+                        block_table,
+                        self.block_size,
+                        self.window_size,
+                        replay_start,
+                    )
             else:
                 _COMPUTE_SWA_INDICES_AND_LENS_KERNEL(
                     decode_swa_indices,

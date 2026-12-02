@@ -21,6 +21,9 @@ from vllm.models.deepseek_v4.common.ops.fused_indexer_q import MXFP4_BLOCK_SIZE
 from vllm.models.deepseek_v4.common.ops.save_partial_states import (
     _SAVE_PARTIAL_STATES_KERNEL,
 )
+from vllm.models.deepseek_v4.common.ops.tree_compress import (
+    tree_compress_norm_rope_store,
+)
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -136,10 +139,15 @@ class CompressorMetadata:
     token_to_req_indices: torch.Tensor | None = None  # [num_tokens]
     num_decode_tokens: int | None = None
     c128_boundary: bool | None = None
+    # The batch's TreeVerifyContext when it verifies speculative trees.
+    tree_verify: Any = None
 
 
 class CompressorMetadataBuilder(AttentionMetadataBuilder):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    # Tree rows' states go to their own slots; the compressor pools tree
+    # boundary entries along their paths (tree_compress_norm_rope_store).
+    supports_tree_verify: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -181,6 +189,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
                 if self.block_size == 8 and not async_spec_decode
                 else None
             ),
+            tree_verify=common_attn_metadata.tree_verify,
         )
 
 
@@ -300,6 +309,26 @@ class DeepseekCompressor(nn.Module):
 
         self.overlap = compress_ratio == 4
         self.coff = 1 + self.overlap
+        # Tree rows write entries only for ratios kept in per-node scratch;
+        # the others' tree rows have no compressed slot.
+        spec_config = vllm_config.speculative_config
+        self.tree_scratch = (
+            spec_config is not None
+            and spec_config.use_tree()
+            and compress_ratio in spec_config.tree_scratch_ratios
+        )
+        if (
+            self.tree_scratch
+            and self.head_dim == 512
+            and vllm_config.cache_config.cache_dtype != "fp8_ds_mla"
+        ):
+            # Tree rows pool their own paths into per-node scratch entries;
+            # the full-cache bf16/fp8 layout (head_dim 512) cannot hold them.
+            raise ValueError(
+                "speculative tree verification needs the fp8_ds_mla KV cache "
+                "layout for DeepSeek-V4 (head_dim 512), got "
+                f"cache_dtype={vllm_config.cache_config.cache_dtype}."
+            )
 
         # The head=512 cr>=128 no-overlap deep gather uses the two-stage
         # compressor, which needs an fp32 scratch [max_batched, 512] for
@@ -592,3 +621,30 @@ class DeepseekCompressor(nn.Module):
             scale_dim=self._scale_dim,
             **extra_kwargs,
         )
+        if state_metadata.tree_verify is not None and self.tree_scratch:
+            # Tree boundary rows pool their own paths (the pass above pooled
+            # positions linearly) into their nodes' scratch entries.
+            tree_compress_norm_rope_store(
+                state_metadata.tree_verify,
+                num_actual,
+                state_cache,
+                positions,
+                slot_mapping,
+                token_to_req_indices,
+                block_table,
+                block_size,
+                state_width,
+                cos_sin_cache,
+                kv_cache,
+                k_cache_metadata.slot_mapping,
+                self.head_dim,
+                self.rope_head_dim,
+                self.compress_ratio,
+                self.overlap,
+                self.use_fp4_cache,
+                self.norm.weight,
+                self.rms_norm_eps,
+                self._quant_block,
+                self._token_stride,
+                self._scale_dim,
+            )

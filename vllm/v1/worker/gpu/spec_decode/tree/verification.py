@@ -32,6 +32,7 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.ops.tree_context import TreeVerifyContext
+from vllm.v1.attention.ops.tree_indexed import tree_accept_depth_cap
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import LogprobsTensors
@@ -1024,11 +1025,19 @@ class TreeVerificationManager:
             for r, b in enumerate(b_vals):
                 rows[r, : 1 + b] = np.arange(cu[r], cu[r] + 1 + b)
             row_tokens = row_draws[async_tensor_h2d(rows, device=self.device)]
+        token_ids = tree_batch.token_ids
+        parents = tree_batch.parents
+        num_nodes = tree_batch.num_nodes
+        cap = self.accept_depth_cap(input_batch)
+        if cap is not None:
+            # Nodes past a request's cap hold no token, so the walk stops
+            # before them.
+            token_ids = torch.where(tree_batch.depths > cap[:, None], -1, token_ids)
+            # The walk reads both with one row stride (contiguous() keeps
+            # a single packed row's stride).
+            parents = torch.empty_like(token_ids).copy_(parents)
         sampled, num_sampled = self.tree_verifier.walk(
-            row_tokens,
-            tree_batch.token_ids,
-            tree_batch.parents,
-            tree_batch.num_nodes,
+            row_tokens, token_ids, parents, num_nodes
         )
         if self.tree_width_ctl is not None and tree_batch is not None:
             self.tree_width_ctl.observe(
@@ -1038,6 +1047,21 @@ class TreeVerificationManager:
             )
         return self.finish_verify(
             logits, processed, input_batch, sampled, num_sampled, cu
+        )
+
+    def accept_depth_cap(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """Deepest depth each tree request may accept this step, for targets
+        with chunk-compressed KV (``tree_accept_depth_cap``); None otherwise."""
+        spec = self.speculative_config
+        if spec is None or not spec.tree_compress_ratios:
+            return None
+        assert self.req_states is not None
+        return tree_accept_depth_cap(
+            self.req_states.num_computed_tokens.gpu[input_batch.idx_mapping],
+            spec.tree_compress_ratios,
+            spec.tree_scratch_ratios,
+            spec.num_draft_rows_per_req,
+            self.max_model_len,
         )
 
     def finish_verify(
