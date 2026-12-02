@@ -706,8 +706,13 @@ def _warmup_kernels(
             # kernel during the prefill step.
             vocab_size = model_runner.model_config.get_vocab_size()
             bitmask_width = (vocab_size + 31) // 32
+            # The bitmask builder writes one fixed block per request for a
+            # chain batch (a tree batch's rows are packed at verify time).
+            chain_stride = model_runner.num_speculative_steps + (
+                0 if getattr(model_runner.model_config, "is_diffusion", False) else 1
+            )
             grammar_bitmask = np.full(
-                (len(req_ids) * model_runner.decode_query_len, bitmask_width),
+                (len(req_ids) * chain_stride, bitmask_width),
                 fill_value=-1,
                 dtype=np.int32,
             )
