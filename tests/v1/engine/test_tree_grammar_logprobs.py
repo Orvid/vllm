@@ -199,7 +199,9 @@ def test_df2t_logprobs_returned_and_match_target_t0():
     params = SamplingParams(max_tokens=48, temperature=0.0, logprobs=5)
     want_ids, want_lp = _run_engine(_PROMPTS, params, method=None)
     got_ids, got_lp = _run_engine(_PROMPTS, params, method="dflash")
-    for i, (g, g_lp, want, w_lp) in enumerate(zip(got_ids, got_lp, want_ids, want_lp)):
+    for i, (g, g_lp, _want, _w_lp) in enumerate(
+        zip(got_ids, got_lp, want_ids, want_lp)
+    ):
         assert g_lp is not None, f"prompt {i}: df2t returned no logprobs"
         assert len(g_lp) == len(g), (
             f"prompt {i}: one logprob row per emitted token "

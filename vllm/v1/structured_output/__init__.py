@@ -407,9 +407,18 @@ class StructuredOutputManager:
             return None
 
         # Covers both speculative decoding and diffusion LLMs (canvas_length).
+        spec_config = self.vllm_config.speculative_config
         max_num_spec_tokens = self.vllm_config.num_speculative_tokens
         is_diffusion = self.vllm_config.model_config.is_diffusion
         mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
+        # A tree schedules one row per verify node, which can be wider than the
+        # drafter depth; size the bitmask buffer for the widest packed batch.
+        bitmask_depth = max_num_spec_tokens
+        if (
+            spec_config is not None
+            and getattr(spec_config, "use_tree", lambda: False)()
+        ):
+            bitmask_depth = max(bitmask_depth, spec_config.num_draft_rows_per_req)
 
         if self._grammar_bitmask is None:
             max_batch_size = self.vllm_config.scheduler_config.max_num_seqs
@@ -419,7 +428,7 @@ class StructuredOutputManager:
             # one for each speculative position, and one more for the
             # bonus token / non-speculative token.
             self._grammar_bitmask = allocate_token_bitmask(
-                max_batch_size * (1 + max_num_spec_tokens), vocab_size
+                max_batch_size * (1 + bitmask_depth), vocab_size
             )
 
         # Generate a batched bitmask for all structured output requests.
@@ -466,7 +475,14 @@ class StructuredOutputManager:
         else:
             # Fallback to serial filling of bitmasks for small-batch-size cases
             for grammar_idx, req_id in enumerate(structured_output_request_ids):
-                base_index = grammar_idx * mask_stride
+                # A tree batch packs every request's rows (the anchor plus its
+                # scheduled drafts) with no fixed stride; other batches keep
+                # each request's fixed `mask_stride` block.
+                base_index = (
+                    cumulative_index
+                    if scheduled_spec_parents is not None
+                    else grammar_idx * mask_stride
+                )
                 request = requests[req_id]
                 structured_output_request = request.structured_output_request
 
@@ -586,7 +602,7 @@ class StructuredOutputManager:
                 )
                 # Diffusion LLMs don't sample a bonus token after the
                 # scheduled positions, so skip its bitmask in that case.
-                tokens_to_mask = (
+                tokens_to_mask = list(
                     chain(req_tokens, (-1,))
                     if not (is_diffusion and req_tokens)
                     else req_tokens
@@ -616,6 +632,9 @@ class StructuredOutputManager:
 
                 if state_advancements > 0:
                     grammar.rollback(state_advancements)
+
+                if scheduled_spec_parents is not None:
+                    cumulative_index += len(tokens_to_mask)
 
         bitmask_tensor = self._grammar_bitmask
         num_masks = len(structured_output_request_ids) * mask_stride

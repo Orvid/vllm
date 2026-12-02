@@ -214,6 +214,12 @@ class DraftTokensHandler:
             out_req_ids = list(drafts_by_req)
         else:
             out_req_ids = [req_id for req_id in req_ids if req_id in drafts_by_req]
+        if self._tree_pending:
+            # The stashed tree batch is this step's; drafts retained from an
+            # earlier step have no parents in it, so the scheduler must not
+            # treat them as tree drafts.
+            stashed = set(self._tree_req_ids)
+            out_req_ids = [req_id for req_id in out_req_ids if req_id in stashed]
         draft_token_ids: list[list[int]] = []
         for req_id in out_req_ids:
             drafts = drafts_by_req[req_id]

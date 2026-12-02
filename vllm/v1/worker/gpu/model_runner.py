@@ -667,6 +667,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 vocab_size=self.vocab_size,
                 device=self.device,
                 mask_stride=self.decode_query_len,
+                # The bitmask builder's fixed per-request block for a chain
+                # batch (`mask_stride` is a tree batch's wider query width).
+                chain_mask_stride=self.vllm_config.num_speculative_tokens
+                + (0 if self.model_config.is_diffusion else 1),
             )
 
         if self.is_pooling_model and self.is_last_pp_rank:

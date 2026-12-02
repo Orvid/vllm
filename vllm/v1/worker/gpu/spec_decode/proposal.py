@@ -5,7 +5,7 @@
 A drafter that proposes its whole block at once hands the consumer a
 :class:`DraftProposal`; the consumer decides which candidates to take, which
 scores to ask for, and how to rank them, so drafters never shape the
-verification tree.
+verification path.
 
 Draft position ``s`` of request ``r`` follows position ``s - 1`` (the request's
 anchor token at ``s = 0``). Every query runs on the device without host syncs,

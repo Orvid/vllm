@@ -2406,7 +2406,14 @@ class Scheduler(SchedulerInterface):
         spec_parents: dict[str, list[int]] = {}
         for req_id in structured_output_request_ids:
             request = self.requests.get(req_id)
-            if request is not None and request.draft_parents is not None:
+            if (
+                request is not None
+                and request.draft_parents is not None
+                and scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+            ):
+                # Only a request that scheduled drafts verifies a tree this
+                # step; a stale carry from an earlier step would make the
+                # bitmask builder treat a plain decode as a tree.
                 spec_parents[req_id] = request.draft_parents
         bitmask = self.structured_output_manager.grammar_bitmask(
             self.requests,
