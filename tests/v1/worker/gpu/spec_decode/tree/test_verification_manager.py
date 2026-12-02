@@ -69,9 +69,11 @@ def _tree(token: int = 7) -> TreeDraft:
 
 def test_manager_add_request_resets_the_slot():
     """A reused request-state slot must not serve its previous occupant's
-    tree: the flag and the width controller are reset."""
+    tree: the flag, the PP width and the width controller are reset."""
     mgr = _manager()
     mgr.tree_valid[2] = True
+    mgr.tree_pp_widths = np.zeros(mgr.max_num_reqs, dtype=np.int64)
+    mgr.tree_pp_widths[2] = 3
     ctl = SimpleNamespace(added=[])
     mgr.tree_width_ctl = ctl  # type: ignore[assignment]
 
@@ -81,6 +83,7 @@ def test_manager_add_request_resets_the_slot():
     ctl.add_request = add_request  # type: ignore[method-assign]
     mgr.add_request(2)
     assert not mgr.tree_valid[2]
+    assert mgr.tree_pp_widths[2] == 0
     assert ctl.added == [2]
 
 

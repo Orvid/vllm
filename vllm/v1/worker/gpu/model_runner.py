@@ -184,6 +184,10 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     get_max_chunk_logits,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.tree.selection.layout import (
+    packed_row_width,
+    verify_arena_width,
+)
 from vllm.v1.worker.gpu.spec_decode.tree.verification import (
     TreeVerificationManager,
     tree_ensure_staged,
@@ -400,10 +404,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
+            tree_nodes = 0
+            spec = self.speculative_config
+            if spec is not None and spec.use_tree():
+                tree_nodes = spec.tree_nodes_max
+            # Earlier stages build the same trees (packed rows) and compact
+            # their own KV after each verify (accepted arenas).
             self.pp_handler = PPHandler(
                 max_num_reqs=self.max_num_reqs,
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
+                num_draft_tokens=self._draft_carry_width(),
+                tree_packed_width=packed_row_width(tree_nodes) if tree_nodes else 0,
+                tree_arena_width=verify_arena_width(tree_nodes) if tree_nodes else 0,
             )
 
         # Samplers and decode_query_len created in load_model() after
@@ -1425,6 +1438,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.pp_handler is not None:
             outputs = self.pp_handler.get_prev_sampled_outputs()
             if outputs is not None:
+                tree = outputs.pop("tree", None)
+                if tree is not None:
+                    self.tree_mgr.accept_relayed(**tree)
                 self.postprocess_sampled(**outputs)
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -2539,11 +2555,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
+            # The tree verify's anchor positions ride the accepted-arenas
+            # relay (taken before this step commits), so earlier stages
+            # compact from the same anchors the last stage walked.
             self.pp_handler.broadcast(
                 sampler_output.sampled_token_ids,
                 num_sampled,
                 num_rejected,
                 input_batch,
+                accepted_arenas=(
+                    self.tree_mgr.tree_verifier.accepted_arenas
+                    if self.tree_mgr.tree_verifier is not None
+                    else None
+                ),
+                tree_anchors=(
+                    self.req_states.num_computed_tokens.gpu[
+                        input_batch.idx_mapping
+                    ].clone()
+                    if input_batch.tree_batch is not None
+                    else None
+                ),
             )
 
         assert self.prompt_logprobs_worker is not None
@@ -2629,6 +2660,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        pp_tree_width: int | None = None
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
@@ -2638,6 +2670,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            if (
+                self.use_pp
+                and self.tree_mgr.tree_width_ctl is not None
+                and not input_batch.has_structured_output_reqs
+            ):
+                # Pipeline parallelism: choose the next verify width as the
+                # trees are drafted; it travels with them to every stage.
+                pp_tree_width = self.tree_mgr.select_tree_width(
+                    input_batch.idx_mapping_np,
+                    timed=(
+                        not input_batch.has_prefill
+                        and input_batch.tree_batch is not None
+                    ),
+                )
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2690,9 +2736,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     tree_packed if input_batch.has_structured_output_reqs else None
                 ),
             )
+            tree_widths = self.tree_mgr.draft_widths(input_batch, pp_tree_width)
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
-                self.pp_handler.broadcast_drafts(draft_tokens)
+                self.pp_handler.broadcast_drafts(
+                    draft_tokens,
+                    tree_packed,
+                    tree_widths,
+                )
 
         if defer_kv_finalize:
             self.kv_connector.finalize_step()

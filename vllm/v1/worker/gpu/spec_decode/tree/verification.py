@@ -6,11 +6,11 @@ The model runner owns the decode pipeline; this manager owns everything about
 verifying drafted trees against the target: the per-step tree structure
 (``TreeVerifyContext``), the traversal ``TreeVerifier``, the accepted-KV
 compaction reservation and compactor, the device tree carry, the recurrent
-(mixer) commit and the adaptive verify-width controller.
+(mixer) commit, the adaptive verify-width controller and the PP width relay.
 The runner's contact points are a handful of hooks (``add_request``,
 ``prepare_tree``, ``sample``, ``post_sample``, ``store_trees``/``load_trees``,
-``trim_verify_width``, profiling and reservation), mirroring
-``AdaptiveVerificationManager``. The manager reads
+``accept_relayed``, ``draft_widths``, ``trim_verify_width``, profiling and
+reservation), mirroring ``AdaptiveVerificationManager``. The manager reads
 ``input_batch`` / ``req_states`` / ``sampler`` only through the objects bound
 by the constructor; it never imports the runner.
 """
@@ -355,6 +355,7 @@ class TreeVerificationManager:
         # Adaptive tree verify width: the uniform decode query lengths a step
         # may run at, and the width chooser.
         self.tree_width_ctl: TreeWidthController | None = None
+        self.tree_pp_widths: np.ndarray | None = None
         self.tree_step_pure = False
         # The verify batch's per-row tree structure, and the target's
         # stateful mixers, which commit accepted paths themselves.
@@ -425,15 +426,16 @@ class TreeVerificationManager:
         ladder when enabled)."""
         spec = self.speculative_config
         decode_query_lens = {decode_query_len}
-        if spec is None or not spec.use_tree():
-            return decode_query_lens
-        if self.use_pp:
-            raise NotImplementedError(
-                "tree verification under pipeline parallelism is not supported"
-            )
-        if spec.adaptive_tree_width:
+        if spec is not None and spec.use_tree() and spec.adaptive_tree_width:
             ladder = spec.tree_verify_width_ladder
             decode_query_lens = {1 + w for w in ladder}
+            # Under pipeline parallelism the drafting (last) stage chooses
+            # the width and reports only that many drafts to the scheduler,
+            # so every stage verifies the same width.
+            if len(ladder) > 1 and self.use_pp:
+                # Per request state: its next step's verify width (0 = the
+                # full width), chosen by the last stage as it drafts.
+                self.tree_pp_widths = np.zeros(self.max_num_reqs, dtype=np.int64)
             if len(ladder) > 1 and self.is_last_pp_rank:
                 self.tree_width_ctl = TreeWidthController(
                     ladder,
@@ -441,28 +443,34 @@ class TreeVerificationManager:
                     self.device,
                     tp_size=self.parallel_config.tensor_parallel_size,
                 )
-        assert spec.max_tree_depth is not None
-        self.tree_ctx = TreeVerifyContext(
-            self.max_num_tokens,
-            self.max_num_reqs,
-            spec.max_tree_depth,
-            self.device,
-            max_width=spec.tree_nodes_max,
-        )
-        recurrent = {
-            name: layer
-            for name, layer in static_forward_context.items()
-            if isinstance(layer, MambaBase) and name not in draft_attn_layer_names
-        }
-        if recurrent:
-            self.tree_recurrent = TreeRecurrentLayers(
-                recurrent,
-                min(
-                    self.max_num_tokens,
-                    self.max_num_reqs * spec.tree_decode_width,
-                ),
+        if spec is not None and spec.use_tree():
+            assert spec.max_tree_depth is not None
+            self.tree_ctx = TreeVerifyContext(
+                self.max_num_tokens,
+                self.max_num_reqs,
+                spec.max_tree_depth,
                 self.device,
+                max_width=spec.tree_nodes_max,
             )
+            recurrent = {
+                name: layer
+                for name, layer in static_forward_context.items()
+                if isinstance(layer, MambaBase) and name not in draft_attn_layer_names
+            }
+            if recurrent:
+                if self.use_pp:
+                    raise NotImplementedError(
+                        "tree verification of recurrent layers under pipeline "
+                        "parallelism (earlier stages do not commit their state)"
+                    )
+                self.tree_recurrent = TreeRecurrentLayers(
+                    recurrent,
+                    min(
+                        self.max_num_tokens,
+                        self.max_num_reqs * spec.tree_decode_width,
+                    ),
+                    self.device,
+                )
         return decode_query_lens
 
     def init_verifier(self, spec: SpeculativeConfig) -> None:
@@ -504,6 +512,8 @@ class TreeVerificationManager:
         """A reused request-state slot must not serve its previous occupant's
         drafted tree."""
         self.tree_valid[req_index] = False
+        if self.tree_pp_widths is not None:
+            self.tree_pp_widths[req_index] = 0
         if self.tree_width_ctl is not None:
             self.tree_width_ctl.add_request(req_index)
 
@@ -557,6 +567,72 @@ class TreeVerificationManager:
             self.tree_store, idx_mapping, num_draft_tokens_per_req
         )
 
+    def draft_widths(
+        self, input_batch: InputBatch, pp_tree_width: int | None
+    ) -> np.ndarray | None:
+        """The widths the drafted trees are verified at this step (the
+        pipeline-parallel width choice), recorded per request state; ``None``
+        without adaptive-width PP."""
+        if self.tree_pp_widths is None:
+            return None
+        tree_widths = np.full(input_batch.num_reqs, pp_tree_width or 0)
+        self.tree_pp_widths[input_batch.idx_mapping_np] = tree_widths
+        return tree_widths
+
+    def accept_relayed(
+        self,
+        tree_widths: np.ndarray | None,
+        keep_np: np.ndarray,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        num_sampled: torch.Tensor,
+        tree_packed: torch.Tensor | None,
+        accepted_arenas: torch.Tensor | None,
+        tree_batch: Any,
+        tree_anchors: torch.Tensor | None,
+    ) -> None:
+        """Earlier PP stage, tree verification: commit a verify the last
+        stage walked and keep the trees it drafted next.
+
+        Compacts this stage's tree KV with the last stage's accepted arenas
+        (as ``compact_tree_accepted_kv`` does there), then stores the next
+        trees for this stage's ``load_trees``. Requests freed since the
+        verify (``keep_np`` false) are skipped: their blocks may be reused.
+        """
+        keep = torch.as_tensor(keep_np, device=self.device)
+        if accepted_arenas is not None and tree_batch is not None:
+            assert tree_anchors is not None
+            compaction = self.tree_compaction
+            if compaction is not None:
+                assert self.block_tables is not None
+                num_reqs = idx_mapping.shape[0]
+                block_tables = self.block_tables.gather_block_tables(
+                    idx_mapping, num_reqs_padded=num_reqs
+                )
+                compaction.compact(
+                    torch.where(keep, num_sampled, 1),
+                    accepted_arenas,
+                    tree_anchors,
+                    block_tables,
+                    num_reqs,
+                    tree_batch,
+                )
+        if tree_packed is not None:
+            if self.tree_store is None:
+                self.tree_store = torch.zeros(
+                    self.max_num_reqs,
+                    tree_packed.shape[1],
+                    dtype=tree_packed.dtype,
+                    device=self.device,
+                )
+            rows = idx_mapping_np[keep_np]
+            self.tree_store[torch.as_tensor(rows, device=self.device)] = tree_packed[
+                keep
+            ]
+            self.tree_valid[rows] = True
+            if self.tree_pp_widths is not None and tree_widths is not None:
+                self.tree_pp_widths[rows] = tree_widths[keep_np]
+
     # -- per-step prepare -------------------------------------------------------
 
     def prepare_tree(
@@ -598,9 +674,10 @@ class TreeVerificationManager:
         bitmask rows were built for every scheduled draft.
         """
         ctl = self.tree_width_ctl
+        pp_widths = self.tree_pp_widths
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         if (
-            ctl is None
+            (ctl is None and pp_widths is None)
             or not draft_tokens
             or scheduler_output.has_structured_output_requests
         ):
@@ -612,14 +689,22 @@ class TreeVerificationManager:
             dtype=np.int64,
             count=len(draft_tokens),
         )
-        # The previous step's interval ends here: it was a sample of its
-        # width's cost if it verified trees only.
-        timed = self.tree_step_pure
-        self.tree_step_pure = (
-            len(draft_tokens) == len(scheduler_output.num_scheduled_tokens)
-            and not scheduler_output.scheduled_new_reqs
-        )
-        width = self.select_tree_width(slots, timed)
+        if pp_widths is not None:
+            # Pipeline parallelism: the width the last stage chose as it
+            # drafted these trees, the same on every stage.
+            chosen = pp_widths[slots]
+            if not (chosen > 0).all():
+                return scheduler_output
+            width = int(chosen.max())
+        else:
+            # The previous step's interval ends here: it was a sample of its
+            # width's cost if it verified trees only.
+            timed = self.tree_step_pure
+            self.tree_step_pure = (
+                len(draft_tokens) == len(scheduler_output.num_scheduled_tokens)
+                and not scheduler_output.scheduled_new_reqs
+            )
+            width = self.select_tree_width(slots, timed)
         if all(len(drafts) <= width for drafts in draft_tokens.values()):
             return scheduler_output
         num_scheduled_tokens = dict(scheduler_output.num_scheduled_tokens)
@@ -1042,7 +1127,7 @@ class TreeVerificationManager:
         if self.tree_width_ctl is not None and tree_batch is not None:
             self.tree_width_ctl.observe(
                 input_batch.idx_mapping,
-                tree_batch.num_nodes,
+                num_nodes,
                 self.tree_verifier.accepted_arenas[:num_reqs],
             )
         return self.finish_verify(
