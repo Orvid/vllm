@@ -24,6 +24,7 @@ from vllm.config.utils import (
 )
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config, iter_rope_parameters
+from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.transformers_utils.repo_utils import get_subfolder_path
 from vllm.utils.import_utils import LazyLoader
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -135,6 +136,12 @@ _METHOD_SPECIFIC_OPTIONS = (
 
 # Minimum tree node budget when no asset-driven bound is configured.
 _DEFAULT_FLOOR = 1
+# In-tree compressed entries complete at node depths that are multiples of the
+# ratio; the deepest nodes a tree reaches are rarest, so ratios above this
+# rarely complete an entry inside a tree. Their boundaries are instead
+# guarded by ``tree_accept_depth_cap`` (the walk stops short of them), and
+# no per-node scratch reservation (r * (budget + 2) positions each) is made.
+_MAX_SCRATCH_RATIO = 8
 
 # RoPE types for which get_rope uses max_position_embeddings only to size the
 # cos_sin_cache, so raising it leaves the rotary frequencies unchanged. Others
@@ -2172,7 +2179,37 @@ class SpeculativeConfig:
         """
         if not self.use_tree():
             return 0
-        return 1 + self.max_tree_budget
+        return 1 + self.max_tree_budget + self.tree_scratch_positions
+
+    @property
+    def tree_compress_ratios(self) -> tuple[int, ...]:
+        """The target's KV compression ratios (DeepSeek-V4 style compressed
+        attention: one cache entry per ``r`` positions), above 1, from the
+        target's own declaration (legacy ``compress_ratios`` or the
+        per-layer ``layer_types`` of upstream DeepSeek-V4 configs; see
+        ``vllm.transformers_utils.deepseek_v4_utils.get_compress_ratios``).
+        """
+        if self.target_model_config is None:
+            return ()
+        ratios = get_compress_ratios(self.target_model_config.hf_config)
+        return tuple(sorted({r for r in ratios if r > 1}))
+
+    @property
+    def tree_scratch_ratios(self) -> tuple[int, ...]:
+        """Compression ratios whose entries a tree can complete inside itself
+        and so keeps in per-node scratch entries. A tree rarely completes an
+        entry of a larger ratio; when one would, its walk stops short of the
+        completing depth (see ``tree_indexed.tree_accept_depth_cap``)."""
+        return tuple(r for r in self.tree_compress_ratios if r <= _MAX_SCRATCH_RATIO)
+
+    @property
+    def tree_scratch_positions(self) -> int:
+        """Positions past the verify block whose compressed entries hold the
+        in-tree entries: one entry per node, starting past the block."""
+        return max(
+            (r * (self.max_tree_budget + 2) for r in self.tree_scratch_ratios),
+            default=0,
+        )
 
     @property
     def tree_nodes_max(self) -> int:

@@ -86,6 +86,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.attention.ops.tree_indexed import tree_indexer_logits
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -1253,6 +1254,29 @@ def sparse_attn_indexer(
             ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
+        if attn_metadata_narrowed.tree_scratch_ratio:
+            # The FP4 half of this incompatibility is rejected at construction
+            # (startup); the padded path depends on batch-shape divisibility,
+            # which is only known at forward time without a device sync.
+            assert not needs_padded_path and not use_fp4_cache, (
+                "speculative tree rows need flattened FP8 indexer decode"
+            )
+            assert attn_metadata_narrowed.positions is not None
+            assert attn_metadata_narrowed.token_to_req is not None
+            assert attn_metadata_narrowed.entry_block_table is not None
+            tree_indexer_logits(
+                logits,
+                q_quant,
+                weights,
+                kv_cache,
+                attn_metadata_narrowed.tree_verify,
+                num_decode_tokens,
+                attn_metadata_narrowed.positions,
+                attn_metadata_narrowed.token_to_req,
+                attn_metadata_narrowed.entry_block_table,
+                attn_metadata_narrowed.tree_scratch_ratio,
+                attn_metadata_narrowed.tree_max_nodes,
+            )
         if candidate_blocks is not None:
             # Two-level selection (v4.1) on the decode logits; columns are
             # request-local compressed positions. seq_lens is (B, next_n)
@@ -1441,6 +1465,17 @@ class SparseAttnIndexer(CustomOp):
         self.dcp_world_size = parallel_config.decode_context_parallel_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.use_pcp = parallel_config.prefill_context_parallel_size > 1
+        spec_config = vllm_config.speculative_config
+        if (
+            use_fp4_cache
+            and spec_config is not None
+            and spec_config.use_tree()
+            and self.compress_ratio in spec_config.tree_scratch_ratios
+        ):
+            raise ValueError(
+                "speculative tree rows need the flattened FP8 indexer decode, "
+                "which the FP4 KV cache does not provide."
+            )
         self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
         self.dcp_direct_topk_max_rows = 0
         if (
