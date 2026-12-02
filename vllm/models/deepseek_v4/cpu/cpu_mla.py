@@ -13,6 +13,8 @@ allowed to run triton-cpu inside the model's forward path, so
 reimplementation of the same per-token block-table-resolution math.
 """
 
+from typing import ClassVar
+
 import torch
 
 from vllm.models.deepseek_v4.sparse_mla import (
@@ -44,6 +46,11 @@ class DeepseekV4CPUFlashMLAMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
     directly from `positions` instead, so building it here (whether
     eagerly or via the shared base's triton kernel) would be wasted work.
     """
+
+    # The CPU decode path recomputes local top-k without the tree row remap
+    # (remap_tree_decode_indices); in-tree compressed entries would read
+    # stale linear slots, so tree verification fails closed here.
+    supports_tree_verify: ClassVar[bool] = False
 
     def _build_c128a_metadata(
         self,

@@ -184,3 +184,34 @@ def test_compaction_layout_takes_a_layers_declared_byte_runs():
     segments, _, _ = mgr.compaction_layout()
 
     assert segments == {"indexer.k_cache": (128, 4), "swa_cache": (576, 8)}
+
+
+def test_deepseek_v4_caches_declare_their_tree_kv_segments():
+    """The real DeepSeek-V4 caches declare the byte runs the KV-cache dtype
+    cannot imply: the attention cache's 576 B values + 8 B scales, and the
+    indexer cache's (head_dim - 4) values + 4 B scales."""
+    from vllm.models.deepseek_v4.attention import (
+        DeepseekV4Attention,
+        DeepseekV4IndexerCache,
+    )
+
+    class _Attn(DeepseekV4Attention):
+        def _o_proj(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def forward_mqa(self, *args, **kwargs):
+            raise NotImplementedError
+
+        @classmethod
+        def get_padded_num_q_heads(cls, num_heads: int) -> int:
+            raise NotImplementedError
+
+    attn = object.__new__(_Attn)
+    attn.kv_cache_dtype = "fp8_ds_mla"
+    assert attn.tree_kv_segments() == (576, 8)
+    attn.kv_cache_dtype = "auto"
+    assert attn.tree_kv_segments() is None
+
+    indexer = object.__new__(DeepseekV4IndexerCache)
+    indexer.head_dim = 132
+    assert indexer.tree_kv_segments() == (128, 4)

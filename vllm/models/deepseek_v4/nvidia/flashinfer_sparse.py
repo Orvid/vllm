@@ -818,6 +818,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 )
             is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
             if self.compress_ratio == 4:
+                assert swa_metadata.token_to_req_indices is not None
                 if self.topk_indices_buffer is None:
                     raise RuntimeError(
                         "C4A decode requires top-k indices from the indexer."
@@ -831,6 +832,14 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                         block_size,
                         is_valid,
                     )
+                )
+                attn_metadata.remap_tree_decode_indices(
+                    global_indices,
+                    self.topk_indices_buffer[:num_decode_tokens],
+                    num_decode_tokens,
+                    swa_metadata.token_to_req_indices,
+                    block_size,
+                    self.compress_ratio,
                 )
                 extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
             else:

@@ -36,6 +36,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_utils import (
     ConvertReqIndexToGlobalIndexKernel,
 )
+from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     compute_layer_kv_cache_shape_bytes,
@@ -816,3 +817,130 @@ def test_indexer_expanded_block_table_sized_by_decode_tokens():
     )
 
     assert builder.expanded_block_table_buffer.shape == (8, block_table_width)
+
+
+def test_indexer_expanded_block_table_covers_tree_verify_blocks():
+    """A tree verify block (1 + tree width rows, the indexer's decode threshold)
+    is a decode, so it is expanded too; with tree_budget above
+    num_speculative_tokens its rows outnumber the chain's next_n."""
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    vllm_config = create_vllm_config(
+        max_model_len=1024, max_num_seqs=8, max_num_batched_tokens=8192
+    )
+    object.__setattr__(
+        vllm_config,
+        "speculative_config",
+        SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=False,
+            speculator_config=SimpleNamespace(num_scheduled_spec_tokens=16),
+            use_tree=lambda: True,
+            tree_scratch_ratios=(),
+        ),
+    )
+    group = new_kv_cache_group(["layer"], kv_cache_spec)
+    max_num_blocks = group.max_num_blocks_per_req(vllm_config, 1024)
+    block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=["dummy"],
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        block_table_width=block_table_width,
+    )
+
+    assert builder.decode_threshold == 17
+    assert builder.expanded_block_table_buffer.shape == (8 * 17, block_table_width)
+
+
+@requires_accelerator
+def test_tree_row_lengths_leave_shared_seq_lens_untouched():
+    """Tree verify rows get per-row indexer lengths (true position + 1) on the
+    expanded decode rows. The shared per-request seq_lens must keep their
+    values: the tree sampler reads them after the forward and treats a request
+    below its prefill length as mid-prefill, dropping its sampled tokens."""
+    device = torch.device(DEVICE_TYPE)
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+    vllm_config = create_vllm_config(
+        max_model_len=4096, max_num_seqs=8, max_num_batched_tokens=8192
+    )
+    object.__setattr__(
+        vllm_config,
+        "speculative_config",
+        SimpleNamespace(
+            num_speculative_tokens=5,
+            enable_adaptive_verification=False,
+            speculator_config=SimpleNamespace(num_scheduled_spec_tokens=3),
+            use_tree=lambda: True,
+            tree_scratch_ratios=(),
+        ),
+    )
+    group = new_kv_cache_group(["layer"], kv_cache_spec)
+    max_num_blocks = group.max_num_blocks_per_req(vllm_config, 4096)
+    block_table_width = get_block_table_width(max_num_blocks, kv_cache_spec.block_size)
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=["dummy"],
+        vllm_config=vllm_config,
+        device=device,
+        block_table_width=block_table_width,
+    )
+
+    # Two 3-node trees (node 1 under node 0, node 2 under the anchor) with
+    # anchors far apart, so a row's length never stands in for a request's.
+    anchors = [50, 2000]
+    depths = [0, 1, 2, 1]
+    ctx = TreeVerifyContext(8, 8, max_depth=3, device=device, max_width=3)
+    qsl = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+    parents = torch.tensor([[-1, 0, -1]] * 2, dtype=torch.int64, device=device)
+    ctx.fill(qsl, 2, parents, torch.tensor([3, 3], device=device))
+    positions = torch.tensor(
+        [c + d for c in anchors for d in depths], dtype=torch.int64, device=device
+    )
+    seq_lens = torch.tensor([c + 4 for c in anchors], dtype=torch.int32, device=device)
+    block_table = torch.arange(
+        2 * block_table_width, dtype=torch.int32, device=device
+    ).view(2, block_table_width)
+    slot_mapping = torch.tensor(
+        [
+            int(block_table[r, (c + d) // 256]) * 256 + (c + d) % 256
+            for r, c in enumerate(anchors)
+            for d in depths
+        ],
+        dtype=torch.int64,
+        device=device,
+    )
+    common = CommonAttentionMetadata(
+        query_start_loc=qsl,
+        query_start_loc_cpu=qsl.cpu(),
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens.cpu(),
+        num_reqs=2,
+        num_actual_tokens=8,
+        max_query_len=4,
+        max_seq_len=max(anchors) + 4,
+        block_table_tensor=block_table,
+        slot_mapping=slot_mapping,
+        causal=True,
+        positions=positions,
+        tree_verify=ctx,
+    )
+
+    md = builder.build(common_prefix_len=0, common_attn_metadata=common)
+
+    assert seq_lens.tolist() == [c + 4 for c in anchors]
+    assert md.decode is not None
+    expected = [(c + d + 1) // 4 for c in anchors for d in depths]
+    assert md.decode.seq_lens.flatten()[:8].tolist() == expected
