@@ -178,7 +178,8 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
         speculative_config=SimpleNamespace(
-            num_speculative_tokens=2, max_num_new_slots_for_drafting=0
+            num_speculative_tokens=2,
+            max_num_new_slots_for_drafting=0,
         ),
     )
     kv_cache_spec = MambaSpec(
@@ -212,8 +213,11 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
             prefix_match_unit=None,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        num_spec_state_slots_per_req=0,
         speculative_config=SimpleNamespace(
             num_speculative_tokens=2,
+            parallel_drafting=False,
+            use_eagle_block_drop=Mock(return_value=False),
             max_num_new_slots_for_drafting=0,
             enable_adaptive_verification=False,
         ),
@@ -1144,7 +1148,9 @@ def test_recoverssm_layer_keeps_records_outside_kv_cache(
         lambda: SimpleNamespace(world_size=1, rank_in_group=0),
     )
     default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
-    default_vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+    default_vllm_config.speculative_config = SimpleNamespace(
+        num_speculative_tokens=2,
+    )
     default_vllm_config.scheduler_config.max_num_seqs = 5
     default_vllm_config.cache_config.use_replayssm = True
     default_vllm_config.cache_config.use_kda_recoverssm = True

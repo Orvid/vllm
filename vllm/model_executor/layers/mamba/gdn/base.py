@@ -40,10 +40,15 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
         self.cache_config = vllm_config.cache_config
         self.quant_config = vllm_config.quant_config
         self.speculative_config = vllm_config.speculative_config
+        spec = self.speculative_config
         self.num_spec = (
-            self.speculative_config.num_speculative_tokens
-            if self.speculative_config
-            else 0
+            0
+            if spec is None
+            else (
+                0
+                if getattr(spec, "use_tree", lambda: False)()
+                else spec.num_speculative_tokens
+            )
         )
 
     @property
