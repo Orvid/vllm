@@ -76,6 +76,8 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         dcp_local_seq_lens=None,
         positions=positions,
         prompt_lens=torch.tensor([1024], dtype=torch.int32),
+        tree_batch=None,
+        tree_verify=None,
     )
     expected_metadata = {"layer": object()}
     build_attn_metadata = Mock(return_value=expected_metadata)
@@ -121,7 +123,9 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     """
     k = 3
     state = object.__new__(MambaHybridModelState)
-    state.vllm_config = SimpleNamespace(num_speculative_tokens=k)
+    state.vllm_config = SimpleNamespace(
+        num_speculative_tokens=k, uniform_decode_query_len=k + 1
+    )
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
     state._use_replayssm_trackers = False
@@ -152,6 +156,8 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         dcp_local_seq_lens=None,
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
+        tree_batch=None,
+        tree_verify=None,
     )
     build_attn_metadata = Mock(return_value={})
     monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
@@ -184,9 +190,14 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     assert meta.num_prefill_tokens == k + 1
 
 
-def _mamba_hybrid_state(num_speculative_tokens: int) -> MambaHybridModelState:
+def _mamba_hybrid_state(
+    num_speculative_tokens: int, uniform_decode_query_len: int | None = None
+) -> MambaHybridModelState:
     state = object.__new__(MambaHybridModelState)
-    state.vllm_config = SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+    state.vllm_config = SimpleNamespace(
+        num_speculative_tokens=num_speculative_tokens,
+        uniform_decode_query_len=uniform_decode_query_len or 1 + num_speculative_tokens,
+    )
     state.model_config = SimpleNamespace(max_model_len=8192)
     state.prefix_caching = False
     state._use_replayssm_trackers = False
@@ -230,6 +241,8 @@ def _input_batch(
         dcp_local_seq_lens=None,
         positions=torch.zeros(num_tokens, dtype=torch.int64),
         prompt_lens=None,
+        tree_batch=None,
+        tree_verify=None,
     )
 
 
@@ -475,6 +488,21 @@ def test_rows_wider_than_the_speculative_state_window_keep_the_sentinel(
     metadata = _prepare_attn_metadata(state, monkeypatch, input_batch)
 
     assert metadata.num_decode_draft_tokens_cpu.tolist() == [-1, 0, 0]
+
+
+def test_tree_verify_rows_wider_than_the_chain_window_are_speculative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tree verify block has 1 + tree width rows, which can exceed
+    1 + num_speculative_tokens. It must stay a speculative row: as a prefill,
+    the recurrent mixers would advance their state over the tree's nodes as if
+    they were one sequence."""
+    state = _mamba_hybrid_state(num_speculative_tokens=3, uniform_decode_query_len=9)
+    input_batch = _input_batch([9, 5, 12], [8, 4, 0], [False, False, False])
+
+    metadata = _prepare_attn_metadata(state, monkeypatch, input_batch)
+
+    assert metadata.num_decode_draft_tokens_cpu.tolist() == [8, 4, -1]
 
 
 def test_chunked_prefill_tail_of_two_or_three_tokens_keeps_the_sentinel(
