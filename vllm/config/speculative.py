@@ -664,6 +664,17 @@ class SpeculativeConfig:
     tree_builder_num_warps: Literal[1, 2, 4, 8, 16] = 2
     """Warps per request in the tree-builder kernel (a device-local tuning
     knob)."""
+    adaptive_tree_width: bool = False
+    """Adaptive tree verification: each decode step verifies the first ``w``
+    nodes of every request's tree, with ``w`` picked from
+    ``tree_verify_widths`` to maximize expected accepted tokens per unit of
+    profiled step cost. Expected acceptance comes from the trees' node path
+    masses, calibrated online against the verifier's walk."""
+    tree_verify_widths: list[int] | None = None
+    """Candidate verify widths for ``adaptive_tree_width``, each captured as
+    its own uniform decode graph. ``nodes_max`` is always a candidate. Defaults
+    to 7, 15, 31 and 63 below ``nodes_max`` (verify blocks of 8 to 64 rows:
+    row-tiled kernels pad anything just past a power of two to the next)."""
     tree_candidate_top_k: int = Field(default=8, ge=1, le=16)
     """Candidates per draft position for drafters without a candidate head of
     their own (top-k of each position's draft distribution)."""
@@ -2187,6 +2198,28 @@ class SpeculativeConfig:
         """
         return 1 + self.tree_nodes_max if self.use_tree() else 0
 
+    @property
+    def tree_verify_width_ladder(self) -> list[int]:
+        """Ascending tree verify widths a decode step may use.
+
+        Just ``[nodes_max]`` unless ``adaptive_tree_width`` is on. Empty when
+        the tree is disabled.
+        """
+        if not self.use_tree():
+            return []
+        nodes_max = self.tree_nodes_max
+        if not self.adaptive_tree_width:
+            return [nodes_max]
+        widths = self.tree_verify_widths
+        if widths is None:
+            # The anchor plus 2^k - 1 nodes fills whole power-of-two row tiles;
+            # the drafter's depth verifies as many rows as its chain would
+            # (on MoE targets, where every row adds expert reads, the best
+            # width is often near it).
+            widths = [(1 << i) - 1 for i in range(2, 7)]
+            widths.append(self.num_speculative_tokens)
+        return sorted({w for w in widths if 1 <= w < nodes_max} | {nodes_max})
+
     def use_tree(self) -> bool:
         """Whether drafts are verified as a tree (``tree_selection``)."""
         return self.tree_selection is not None
@@ -2198,6 +2231,12 @@ class SpeculativeConfig:
             self.tree_budget = self.max_tree_budget
         if self.tree_budget > self.max_tree_budget:
             raise ValueError("tree_budget exceeds max_tree_budget")
+        if self.tree_verify_widths is not None and any(
+            w < 1 for w in self.tree_verify_widths
+        ):
+            raise ValueError(
+                f"tree_verify_widths must be positive, got {self.tree_verify_widths}"
+            )
         if self.max_tree_budget > 64:
             raise ValueError(
                 "max_tree_budget must be <= 64: the ancestor word is a "

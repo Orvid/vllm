@@ -5,22 +5,26 @@
 The model runner owns the decode pipeline; this manager owns everything about
 verifying drafted trees against the target: the per-step tree structure
 (``TreeVerifyContext``), the traversal ``TreeVerifier``, the accepted-KV
-compaction reservation and compactor, the device tree carry, the recurrent
-(mixer) commit, the adaptive verify-width controller and the PP width relay.
+compaction reservation and compactor, the device tree carry and the adaptive
+verify-width controller.
 The runner's contact points are a handful of hooks (``add_request``,
 ``prepare_tree``, ``sample``, ``post_sample``, ``store_trees``/``load_trees``,
-``accept_relayed``, ``draft_widths``, ``trim_verify_width``, profiling and
-reservation), mirroring ``AdaptiveVerificationManager``. The manager reads
+``trim_verify_width``, profiling and reservation), mirroring
+``AdaptiveVerificationManager``. The manager reads
 ``input_batch`` / ``req_states`` / ``sampler`` only through the objects bound
 by the constructor; it never imports the runner.
 """
 
-from collections.abc import Sequence
+import dataclasses
+import functools
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
 import torch
 
+import vllm.envs as envs
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.logger import init_logger
@@ -28,6 +32,7 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.ops.tree_context import TreeVerifyContext
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.input_batch import (
@@ -39,6 +44,11 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+from vllm.v1.worker.gpu.spec_decode.cost_model import build_width_cost_table
+from vllm.v1.worker.gpu.spec_decode.tree.adaptive_width import (
+    TreeWidthController,
+    default_profile_request_counts,
+)
 from vllm.v1.worker.gpu.spec_decode.tree.compaction import (
     TreeKVCompaction,
     tree_kv_segments,
@@ -340,6 +350,10 @@ class TreeVerificationManager:
         # once the real KV caches exist.
         self.tree_compaction: TreeKVCompaction | None = None
         self._tree_compaction_storage: torch.Tensor | None = None
+        # Adaptive tree verify width: the uniform decode query lengths a step
+        # may run at, and the width chooser.
+        self.tree_width_ctl: TreeWidthController | None = None
+        self.tree_step_pure = False
         # The verify batch's per-row tree structure.
         self.tree_ctx: TreeVerifyContext | None = None
 
@@ -414,7 +428,8 @@ class TreeVerificationManager:
     ) -> set[int]:
         """Tree state that needs the loaded model (the speculator's draft
         layers and the compiled layers), called at load time. Returns the
-        uniform decode query lengths the step may run at."""
+        uniform decode query lengths the step may run at (the adaptive width
+        ladder when enabled)."""
         spec = self.speculative_config
         decode_query_lens = {decode_query_len}
         if spec is None or not spec.use_tree():
@@ -423,6 +438,16 @@ class TreeVerificationManager:
             raise NotImplementedError(
                 "tree verification under pipeline parallelism is not supported"
             )
+        if spec.adaptive_tree_width:
+            ladder = spec.tree_verify_width_ladder
+            decode_query_lens = {1 + w for w in ladder}
+            if len(ladder) > 1 and self.is_last_pp_rank:
+                self.tree_width_ctl = TreeWidthController(
+                    ladder,
+                    self.max_num_reqs,
+                    self.device,
+                    tp_size=self.parallel_config.tensor_parallel_size,
+                )
         assert spec.max_tree_depth is not None
         self.tree_ctx = TreeVerifyContext(
             self.max_num_tokens,
@@ -480,6 +505,8 @@ class TreeVerificationManager:
         """A reused request-state slot must not serve its previous occupant's
         drafted tree."""
         self.tree_valid[req_index] = False
+        if self.tree_width_ctl is not None:
+            self.tree_width_ctl.add_request(req_index)
 
     # -- drafted-tree carry -----------------------------------------------------
 
@@ -494,6 +521,14 @@ class TreeVerificationManager:
             )
         self.tree_store[input_batch.idx_mapping] = tree_packed
         self.tree_valid[input_batch.idx_mapping_np] = True
+        if self.tree_width_ctl is not None:
+            logp, depths = self.speculator.tree_path_stats(input_batch.num_reqs)
+            self.tree_width_ctl.record_trees(
+                input_batch.idx_mapping,
+                input_batch.idx_mapping_np,
+                logp,
+                depths,
+            )
 
     def load_trees(
         self,
@@ -552,9 +587,165 @@ class TreeVerificationManager:
                 else self.tree_ctx.max_width
             )
 
+    # -- adaptive width ---------------------------------------------------------
+
+    def trim_verify_width(self, scheduler_output: SchedulerOutput) -> SchedulerOutput:
+        """Verify only each tree's first ``w`` nodes this step.
+
+        ``w`` comes from the adaptive width controller. Trees are best-first,
+        so any prefix is a valid tree. The scheduler's own output is left
+        untouched: it rolls back the trimmed drafts as rejected ones.
+        Structured-output batches keep the full width, since their grammar
+        bitmask rows were built for every scheduled draft.
+        """
+        ctl = self.tree_width_ctl
+        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        if (
+            ctl is None
+            or not draft_tokens
+            or scheduler_output.has_structured_output_requests
+        ):
+            self.tree_step_pure = False
+            return scheduler_output
+        assert self.req_states is not None
+        slots = np.fromiter(
+            map(self.req_states.req_id_to_index.__getitem__, draft_tokens),
+            dtype=np.int64,
+            count=len(draft_tokens),
+        )
+        # The previous step's interval ends here: it was a sample of its
+        # width's cost if it verified trees only.
+        timed = self.tree_step_pure
+        self.tree_step_pure = (
+            len(draft_tokens) == len(scheduler_output.num_scheduled_tokens)
+            and not scheduler_output.scheduled_new_reqs
+        )
+        width = self.select_tree_width(slots, timed)
+        if all(len(drafts) <= width for drafts in draft_tokens.values()):
+            return scheduler_output
+        num_scheduled_tokens = dict(scheduler_output.num_scheduled_tokens)
+        trimmed: dict[str, list[int]] = {}
+        num_cut = 0
+        for req_id, drafts in draft_tokens.items():
+            cut = max(len(drafts) - width, 0)
+            trimmed[req_id] = drafts[:width] if cut else drafts
+            num_scheduled_tokens[req_id] -= cut
+            num_cut += cut
+        return dataclasses.replace(
+            scheduler_output,
+            num_scheduled_tokens=num_scheduled_tokens,
+            scheduled_spec_decode_tokens=trimmed,
+            total_num_scheduled_tokens=(
+                scheduler_output.total_num_scheduled_tokens - num_cut
+            ),
+        )
+
+    def select_tree_width(self, slots: np.ndarray, timed: bool) -> int:
+        """The adaptive verify width for requests ``slots``. ``timed``:
+        whether the step since the previous selection was a pure tree decode
+        step."""
+        ctl = self.tree_width_ctl
+        assert ctl is not None
+        return ctl.select(slots, timed)
+
+    def profile_width_costs(
+        self,
+        ctl: TreeWidthController,
+        dummy_step: Callable[[int, int, int], tuple[Any, Any]],
+        cudagraph_manager: Any,
+        logits_argmax: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
+        """Profile a uniform decode step's GPU time per verify width and
+        request count: target verify forward, every verify row's logits and
+        draw, and the drafter.
+
+        Captured graphs are timed by back-to-back replays, so host launch
+        overhead (hidden behind the GPU while serving) stays out of the cost.
+        Shapes without a graph are timed as whole dummy steps.
+        """
+        num_reps = 5
+
+        def gpu_ms(fn: Callable[[], Any]) -> float:
+            fn()
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(num_reps):
+                fn()
+            end.record()
+            end.synchronize()
+            return start.elapsed_time(end) / num_reps
+
+        # Sample a little past the captured sizes (where steps lose their
+        # graphs); the table extrapolates linearly beyond.
+        max_tokens = min(
+            self.max_num_tokens,
+            2 * (self.vllm_config.compilation_config.max_cudagraph_capture_size or 0),
+        )
+
+        draft_ms: dict[int, float] = {}
+        samples: dict[tuple[int, int], float] = {}
+        for width in ctl.widths:
+            query_len = 1 + width
+            context_len = max(
+                0,
+                min(
+                    envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
+                    self.max_model_len - query_len - 1,
+                ),
+            )
+            for num_reqs in default_profile_request_counts(self.max_num_reqs):
+                num_tokens = num_reqs * query_len
+                if num_tokens > max_tokens and num_reqs > 1:
+                    break
+                step = functools.partial(dummy_step, num_tokens, query_len, context_len)
+                hidden_states = step()[0]
+                desc = cudagraph_manager.dispatch(
+                    num_reqs, num_tokens, query_len, num_active_loras=0
+                )
+                if desc.cg_mode != CUDAGraphMode.FULL:
+                    samples[(width, num_reqs)] = gpu_ms(step)
+                    continue
+                if num_reqs not in draft_ms:
+                    draft_ms[num_reqs] = self.speculator.profile_draft_ms(
+                        num_reqs, gpu_ms
+                    )
+                assert hidden_states is not None
+                target_ms = gpu_ms(
+                    functools.partial(cudagraph_manager.run_fullgraph, desc)
+                )
+                logits_ms = gpu_ms(
+                    functools.partial(logits_argmax, hidden_states[:num_tokens])
+                )
+                logger.debug(
+                    "tree width %d, %d reqs: target %.3f ms, logits %.3f ms, "
+                    "draft %.3f ms",
+                    width,
+                    num_reqs,
+                    target_ms,
+                    logits_ms,
+                    draft_ms[num_reqs],
+                )
+                samples[(width, num_reqs)] = target_ms + logits_ms + draft_ms[num_reqs]
+        ctl.set_cost_table(
+            build_width_cost_table(
+                samples,
+                ctl.widths,
+                self.max_num_reqs,
+                cudagraph_limit=(
+                    self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+                ),
+            )
+        )
+        logger.info(
+            "Adaptive tree verify widths %s, profiled step ms: %s",
+            ctl.widths,
+            {k: round(v, 3) for k, v in sorted(samples.items())},
+        )
+
     # -- compaction -------------------------------------------------------------
 
-    def reserve_compaction(self, kv_cache_spec: Any) -> None:
+    def reserve_compaction(self, layer_configs: dict[str, Any]) -> None:
         """Reserve the tree compaction buffers inside the memory-profiling pass.
 
         ``TreeKVCompaction`` holds a persistent plan + scratch whose size is
@@ -566,9 +757,9 @@ class TreeVerificationManager:
         part of the profiled non-KV memory and the KV cache is shrunk
         accordingly. The real compactor reuses this storage (see
         ``init_kv_cache``), so no post-profile allocation ever happens.
-        Sizing comes from the KV cache group specs (no KV tensors exist yet),
-        mirrored exactly by :meth:`TreeKVCompaction.__init__`'s view-derived
-        layout.
+        Sizing comes from the KV cache layer configs and their groups (no KV
+        tensors exist yet), mirrored exactly by :meth:`TreeKVCompaction.__init__`'s
+        view-derived layout.
         """
         if self._tree_compaction_storage is not None:
             return
@@ -577,7 +768,7 @@ class TreeVerificationManager:
             return
         from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
-        kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
+        kv_cache_groups = get_kv_cache_groups(self.vllm_config, layer_configs)
         nodes_max = spec.tree_nodes_max
         layer_segments, scratch_ratios, _ = self.compaction_layout()
         nbytes = TreeKVCompaction.reserved_bytes(
@@ -843,6 +1034,12 @@ class TreeVerificationManager:
             tree_batch.parents,
             tree_batch.num_nodes,
         )
+        if self.tree_width_ctl is not None and tree_batch is not None:
+            self.tree_width_ctl.observe(
+                input_batch.idx_mapping,
+                tree_batch.num_nodes,
+                self.tree_verifier.accepted_arenas[:num_reqs],
+            )
         return self.finish_verify(
             logits, processed, input_batch, sampled, num_sampled, cu
         )
