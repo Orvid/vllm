@@ -89,7 +89,11 @@ from vllm.v1.metrics.stats import (
     RequestSpecDecodeMetrics,
     SchedulerStats,
 )
-from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    KVConnectorOutput,
+    ModelRunnerOutput,
+)
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -1036,6 +1040,15 @@ class Scheduler(SchedulerInterface):
                     spec_token_ids = request.spec_token_ids
                     if len(spec_token_ids) > num_scheduled_spec_tokens:
                         spec_token_ids = spec_token_ids[:num_scheduled_spec_tokens]
+                    if request.draft_parents is not None and len(
+                        request.draft_parents
+                    ) > len(spec_token_ids):
+                        # Budget trimming dropped some drafts; the parents
+                        # ride along with the same slice. The carry stays on
+                        # the request for the grammar bitmask step.
+                        request.draft_parents = request.draft_parents[
+                            : len(spec_token_ids)
+                        ]
                     scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
 
                 # New spec tokens will be set in `update_draft_token_ids` before the
@@ -1895,6 +1908,7 @@ class Scheduler(SchedulerInterface):
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
+        request.draft_parents = None
         # Async scheduling: mark all in-flight output as stale. Its tokens are
         # still delivered on return (dropping them would perturb spec-decode
         # acceptance) but must not mutate the reset counters; each step drains
@@ -2382,10 +2396,26 @@ class Scheduler(SchedulerInterface):
         if not structured_output_request_ids:
             return None
 
+        # The scheduled parents live on the requests (trimmed to the
+        # scheduled draft count at schedule time); the grammar steer reads
+        # them per request.
+        spec_parents: dict[str, list[int]] = {}
+        for req_id in structured_output_request_ids:
+            request = self.requests.get(req_id)
+            if (
+                request is not None
+                and request.draft_parents is not None
+                and scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+            ):
+                # Only a request that scheduled drafts verifies a tree this
+                # step; a stale carry from an earlier step would make the
+                # bitmask builder treat a plain decode as a tree.
+                spec_parents[req_id] = request.draft_parents
         bitmask = self.structured_output_manager.grammar_bitmask(
             self.requests,
             structured_output_request_ids,
             scheduler_output.scheduled_spec_decode_tokens,
+            spec_parents or None,
         )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
@@ -3149,9 +3179,12 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.update_state_after_free(request, input_id)
 
     def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
-        for req_id, spec_token_ids in zip(
-            draft_token_ids.req_ids,
-            draft_token_ids.draft_token_ids,
+        parents = draft_token_ids.draft_parents
+        for i, (req_id, spec_token_ids) in enumerate(
+            zip(
+                draft_token_ids.req_ids,
+                draft_token_ids.draft_token_ids,
+            )
         ):
             request = self.requests.get(req_id)
             if request is None or request.is_finished():
@@ -3162,8 +3195,13 @@ class Scheduler(SchedulerInterface):
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
+                request.draft_parents = None
                 continue
 
+            # Keep the carry current for validate_tokens, which skips the
+            # linear-chain check only while a request has tree parents (a
+            # first draft starts with None).
+            request.draft_parents = parents[i] if parents is not None else None
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
                 request, spec_token_ids
@@ -3172,10 +3210,14 @@ class Scheduler(SchedulerInterface):
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
     ) -> None:
+        parents = draft_token_ids.draft_parents
+
         sched_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
-        for req_id, spec_token_ids in zip(
-            draft_token_ids.req_ids,
-            draft_token_ids.draft_token_ids,
+        for i, (req_id, spec_token_ids) in enumerate(
+            zip(
+                draft_token_ids.req_ids,
+                draft_token_ids.draft_token_ids,
+            )
         ):
             request = self.requests.get(req_id)
             if request is None or request.is_finished():
@@ -3190,6 +3232,12 @@ class Scheduler(SchedulerInterface):
             # Trim drafts to scheduled number of spec tokens
             # (needed for chunked prefill case for example).
             del spec_token_ids[orig_num_spec_tokens:]
+            # Keep the carry current for the deferred output path; the trimmed
+            # drafts slice the parents identically.
+            req_parents = parents[i] if parents is not None else None
+            request.draft_parents = (
+                req_parents[:orig_num_spec_tokens] if req_parents is not None else None
+            )
             # Preserve draft slots; rejection sampling handles grammar violations.
             # Pad to original number of spec tokens.
             spec_token_ids.extend([-1] * (orig_num_spec_tokens - len(spec_token_ids)))

@@ -649,11 +649,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.device,
                 logprobs_mode=self.model_config.logprobs_mode,
             )
+            # The bitmask builder's fixed per-request block for a chain batch;
+            # a tree batch's query width (`decode_query_len`) may be narrower
+            # (tree_budget < num_speculative_tokens) or wider.
+            chain_mask_stride = self.vllm_config.num_speculative_tokens + (
+                0 if self.model_config.is_diffusion else 1
+            )
             self.structured_outputs_worker = StructuredOutputsWorker(
-                max_num_logits=self.max_num_reqs * self.decode_query_len,
+                max_num_logits=self.max_num_reqs
+                * max(self.decode_query_len, chain_mask_stride),
                 vocab_size=self.vocab_size,
                 device=self.device,
                 mask_stride=self.decode_query_len,
+                chain_mask_stride=chain_mask_stride,
             )
 
         if self.is_pooling_model and self.is_last_pp_rank:
@@ -2650,7 +2658,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
             # Tree verify keeps each request's tree on device beside its draft tokens
-            # (read by the next step's prepare_inputs).
+            # (read by the next step's prepare_inputs). Like the draft tokens,
+            # the trees reach the scheduler only when structured output needs
+            # them for grammar validation.
             draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             spec = self.speculative_config
             tree_packed = None
@@ -2663,6 +2673,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch,
                 draft_tokens[:, :num_spec_tokens],
+                tree_packed=(
+                    tree_packed if input_batch.has_structured_output_reqs else None
+                ),
             )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:

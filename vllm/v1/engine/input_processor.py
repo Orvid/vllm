@@ -201,17 +201,6 @@ class InputProcessor:
                 )
 
             self.validate_logits_processors_params(params)
-            spec = self.speculative_config
-            if (
-                spec is not None
-                and spec.use_tree()
-                and params.structured_outputs is not None
-            ):
-                raise VLLMValidationError(
-                    "structured outputs are not supported with speculative "
-                    "tree verification yet",
-                    parameter="structured_outputs",
-                )
 
             if self.model_config.is_diffusion:
                 # Without --diffusion-config the served canvas is unknown here;

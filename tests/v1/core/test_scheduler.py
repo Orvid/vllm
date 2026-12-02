@@ -9985,3 +9985,170 @@ def test_empty_spec_step_fails_closed():
     )
     with pytest.raises(RuntimeError, match="returned no sampled token"):
         scheduler.update_from_output(output, empty)
+
+
+class _RecordingGrammar:
+    """Records what reaches the backend validator and rejects negative ids."""
+
+    def __init__(self) -> None:
+        self.seen: list[list[int]] = []
+
+    def validate_tokens(self, tokens: list[int]) -> list[int]:
+        if any(t < 0 for t in tokens):
+            raise OverflowError("llguidance rejects negative token ids")
+        self.seen.append(list(tokens))
+        return tokens
+
+    def is_terminated(self) -> bool:
+        return False
+
+
+def _decode_ready_request(scheduler):
+    request = create_requests(num_requests=1, num_tokens=1)[0]
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    return request
+
+
+def test_scheduler_carries_tree_draft_to_scheduled_output():
+    """Parents stashed via ``update_draft_token_ids`` land on the request for
+    the scheduled step alongside the drafted tokens."""
+    scheduler = create_scheduler(num_speculative_tokens=3)
+    [req] = create_requests(num_requests=1, num_tokens=1)
+    scheduler.add_request(req)
+    rid = req.request_id
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[rid],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    parents = [-1, 0, 1]
+    scheduler.update_draft_token_ids(
+        DraftTokenIds([rid], [[7, 8, 9]], draft_parents=[parents])
+    )
+    output = scheduler.schedule()
+    assert output.scheduled_spec_decode_tokens[rid] == [7, 8, 9]
+    assert req.draft_parents == parents
+
+
+def test_scheduler_trims_tree_to_scheduled_spec_token_count():
+    """Budget-boundary scheduling trims draft tokens to
+    ``num_scheduled_spec_tokens``; the parents must be trimmed to the same
+    count so the tree and scheduled tokens agree at the consume point."""
+    scheduler = create_scheduler(
+        num_speculative_tokens=3,
+        max_num_seqs=2,
+        max_num_batched_tokens=2,
+        max_model_len=100,
+    )
+    [req] = create_requests(num_requests=1, num_tokens=1)
+    scheduler.add_request(req)
+    rid = req.request_id
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[rid],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    parents = [-1, 0, 1]
+    scheduler.update_draft_token_ids(
+        DraftTokenIds([rid], [[7, 8, 9]], draft_parents=[parents])
+    )
+    output = scheduler.schedule()
+    scheduled = output.scheduled_spec_decode_tokens[rid]
+    assert len(scheduled) < len(parents), "budget should have trimmed"
+    assert req.draft_parents is not None
+    assert len(req.draft_parents) == len(scheduled)
+    assert req.draft_parents == parents[: len(scheduled)]
+
+
+def test_scheduler_sets_draft_parents_before_trimming(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The tree carry must be current when the chain trim runs: the trim skips
+    the linear-chain check only while ``request.draft_parents`` is set, and a
+    request's first draft starts with None. The deferred output path no longer
+    validates grammar, but still refreshes the carry."""
+    scheduler = create_scheduler(num_speculative_tokens=3)
+    [req] = create_requests(num_requests=1, num_tokens=1)
+    scheduler.add_request(req)
+    rid = req.request_id
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[rid],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert req.draft_parents is None
+
+    seen: list[list[int] | None] = []
+    trim = scheduler.structured_output_manager.trim_spec_tokens
+
+    def recording_trim(request, tokens):
+        seen.append(request.draft_parents)
+        return trim(request, tokens)
+
+    monkeypatch.setattr(
+        scheduler.structured_output_manager, "trim_spec_tokens", recording_trim
+    )
+    parents = [-1, 0, 1]
+
+    scheduler.update_draft_token_ids(
+        DraftTokenIds([rid], [[7, 8, 9]], draft_parents=[parents])
+    )
+    assert seen == [parents]
+
+    seen.clear()
+    scheduler_output = SimpleNamespace(
+        scheduled_spec_decode_tokens={rid: [0, 0, 0]},
+    )
+    scheduler.update_draft_token_ids_in_output(
+        DraftTokenIds([rid], [[7, 8, 9]], draft_parents=[parents]),
+        scheduler_output,
+    )
+    assert seen == [], "the output path preserves slots without grammar trimming"
+    assert req.draft_parents == parents
+
+
+def test_update_draft_token_ids_strips_ngram_padding():
+    """ngram_gpu pads unfilled draft slots with -1; the trim must strip them
+    before the grammar validator (which otherwise raises)."""
+    scheduler = create_scheduler(num_speculative_tokens=4)
+    request = _decode_ready_request(scheduler)
+
+    grammar = _RecordingGrammar()
+    request.structured_output_request = SimpleNamespace(
+        grammar=grammar, reasoning_ended=True
+    )
+
+    scheduler.update_draft_token_ids(
+        DraftTokenIds([request.request_id], [[10, 11, -1, -1]])
+    )
+
+    assert grammar.seen == [[10, 11]]
+    assert request.spec_token_ids == [10, 11]
