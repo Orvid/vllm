@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, ClassVar, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import torch
 import torch._dynamo.decorators
@@ -28,6 +28,7 @@ from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -42,11 +43,15 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import get_attn_type_from_layers
+from vllm.v1.attention.ops.tree_attention import TREE_MASK_SPAN
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
     is_quantized_kv_cache,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.ops.tree_context import TreeVerifyContext
 
 logger = init_logger(__name__)
 
@@ -330,7 +335,7 @@ def bidirectional_mask_mod(
 
 # Type alias for the block sparsity hint callable signature.
 _block_sparsity_hint_signature = Callable[
-    [torch.Tensor, torch.Tensor, int], torch.Tensor
+    [torch.Tensor, torch.Tensor, torch.Tensor, int], torch.Tensor
 ]
 
 
@@ -341,9 +346,12 @@ class BlockSparsityHint(NamedTuple):
     the kernel iterating over all KV blocks unnecessarily.
 
     Attributes:
-        hint_fn: (q_block_idx [num_tokens, 1], kv_block_idx [1, num_kv_blocks],
-            block_size int) -> bool Tensor [num_tokens, num_kv_blocks].
-            Returns True for block pairs that may contain non-masked elements.
+        hint_fn: (q_idx [num_tokens], logical_q_idx [num_tokens],
+            kv_block_idx [1, num_kv_blocks], block_size int) -> bool Tensor
+            [num_tokens, num_kv_blocks]. ``q_idx`` is the raw packed query
+            index, ``logical_q_idx`` its per-request logical position, used to
+            derive per-query state. Returns True for block pairs that may
+            contain non-masked elements.
 
     """
 
@@ -471,7 +479,17 @@ class FlexAttentionMetadata:
             (is_valid, logical_q_idx, logical_kv_idx) = (
                 self._convert_physical_to_logical(self.doc_ids, q_idx, physical_kv_idx)
             )
-            return is_valid & self.logical_mask_mod(b, h, logical_q_idx, logical_kv_idx)
+            # The tree mask is indexed by the packed query row; ordinary
+            # logical masks receive the batch index ``b`` (always 0 for the
+            # flattened paged batch), as before.
+            first = (
+                q_idx
+                if getattr(self.logical_mask_mod, "wants_physical_q", False)
+                else b
+            )
+            return is_valid & self.logical_mask_mod(
+                first, h, logical_q_idx, logical_kv_idx
+            )
 
         return final_mask_mod
 
@@ -766,9 +784,9 @@ class FlexAttentionMetadata:
                 used_pages.masked_fill_(in_gap, 0)
             if custom_hint:
                 assert self.block_sparsity_hint is not None
-                q_block_idx = logical_q_idx // self.block_size
                 hint_mask = self.block_sparsity_hint.hint_fn(
-                    q_block_idx[:, None],
+                    token_indices,
+                    logical_q_idx,
                     self.logical_block_ids[None, :],
                     self.block_size,
                 )
@@ -830,6 +848,9 @@ class FlexAttentionMetadata:
 
 class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
+    # The builder derives the tree-verify mask from the step's
+    # TreeVerifyContext and bakes it into the metadata (no runner staging).
+    supports_tree_verify: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -931,6 +952,31 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 vllm_config, Attention, self.layer_names
             )
             self.custom_logical_mask_mod = self._maybe_get_custom_mask_mod(layers)
+
+        # Tree verification: persistent pools for the verify rows' ancestor
+        # words / anchor lengths / node depths, derived per step from the
+        # TreeVerifyContext, and the cached mask closure per (width, window).
+        # The closure and pool addresses are stable across steps (torch
+        # compile guards on the captured tensors' identity and shape), so no
+        # per-step recompile happens under full CUDA graphs.
+        spec_config = vllm_config.speculative_config
+        self._tree_mask_c: torch.Tensor | None = None
+        self._tree_mask_words: torch.Tensor | None = None
+        self._tree_mask_depths: torch.Tensor | None = None
+        self._tree_flex_masks: dict[
+            tuple[int, int | None, int], tuple[Callable, BlockSparsityHint]
+        ] = {}
+        if spec_config is not None and spec_config.use_tree():
+            w = spec_config.speculator_config.num_scheduled_spec_tokens
+            self._tree_mask_c = torch.empty(
+                max_num_seqs, dtype=torch.int32, device=device
+            )
+            self._tree_mask_words = torch.zeros(
+                max_num_seqs, w, dtype=torch.int64, device=device
+            )
+            self._tree_mask_depths = torch.zeros(
+                max_num_seqs, w, dtype=torch.int32, device=device
+            )
 
     @staticmethod
     def _get_block_sizes(
@@ -1098,9 +1144,44 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 logical_mask_mod = self.custom_logical_mask_mod
             sliding_window = self.sliding_window
 
+        block_sparsity_hint: BlockSparsityHint | None = None
+        if (
+            common_attn_metadata.tree_verify is not None
+            and self._tree_mask_c is not None
+        ):
+            assert self._tree_mask_words is not None
+            assert self._tree_mask_depths is not None
+            assert common_attn_metadata.positions is not None
+            fill_flex_mask_inputs_from_verify_context(
+                self._tree_mask_words,
+                self._tree_mask_c,
+                self._tree_mask_depths,
+                common_attn_metadata.tree_verify,
+                num_reqs,
+                common_attn_metadata.positions,
+                query_start_loc,
+            )
+            window = getattr(self.kv_cache_spec, "sliding_window", None)
+            w = self._tree_mask_words.shape[1]
+            key = (w, window, id(self.persistent_doc_ids))
+            cached = self._tree_flex_masks.get(key)
+            if cached is None:
+                cached = build_flex_tree_mask(
+                    self._tree_mask_c.shape[0],
+                    self._tree_mask_c,
+                    self._tree_mask_words,
+                    w,
+                    self.persistent_doc_ids,
+                    window=window,
+                    depths=self._tree_mask_depths if window is not None else None,
+                )
+                self._tree_flex_masks[key] = cached
+            logical_mask_mod, block_sparsity_hint = cached
+
         out = self._make_metadata(
             causal=common_attn_metadata.causal,
             logical_mask_mod=logical_mask_mod,
+            block_sparsity_hint=block_sparsity_hint,
             sliding_window=sliding_window,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
@@ -1466,3 +1547,225 @@ def get_kernel_options(
         kernel_options["BLOCK_N"] = block_n_candidate
 
     return kernel_options
+
+
+@triton.jit
+def _flex_mask_inputs_from_context_kernel(
+    row_parent_ptr,  # [max_tokens] int32 per-row parent arena (-1 = anchor child)
+    row_depth_ptr,  # [max_tokens] int32 per-row depth
+    positions_ptr,  # [max_tokens] int64 anchor positions (= context length)
+    widths_ptr,  # [num_reqs] int32 per-request tree width (0 = no tree)
+    qsl_ptr,  # [num_reqs + 1] int32 row offsets
+    c_out_ptr,  # [max_num_reqs] int32
+    words_out_ptr,  # [max_num_reqs, W] int64 (row stride W)
+    depths_out_ptr,  # [max_num_reqs, W] int32 (row stride W)
+    W,
+):
+    """Fill the persistent flex-tree mask pools from the TreeVerifyContext.
+
+    One program per request derives, per node arena ``j`` of the request's
+    verify block: the anchor context length ``C`` (the anchor row's
+    position), the ancestor-or-self word (``1 << j`` or-ed with the parent
+    arena's word — parents precede children), and the node's depth. Rows
+    past a request's tree width are zeroed.
+    """
+    r = tl.program_id(0).to(tl.int64)
+    q0 = tl.load(qsl_ptr + r)
+    c = tl.load(positions_ptr + q0)
+    tl.store(c_out_ptr + r, c.to(tl.int32))
+    w = tl.load(widths_ptr + r)
+    base = r * W
+    one = tl.full((), 1, tl.int64)
+    for j in tl.range(0, W):
+        if j < w:
+            # row_parent holds absolute row ids: the anchor (q0) or a parent
+            # node (q0 + 1 + its arena); parents precede children, so the
+            # parent's word is already stored.
+            p = tl.load(row_parent_ptr + q0 + 1 + j)
+            pa = p - q0 - 1
+            parent = tl.load(
+                words_out_ptr + base + pa, mask=(p >= 0) & (pa >= 0), other=0
+            )
+            word = parent | (one << j)
+            tl.store(words_out_ptr + base + j, word)
+            tl.store(depths_out_ptr + base + j, tl.load(row_depth_ptr + q0 + 1 + j))
+        else:
+            tl.store(words_out_ptr + base + j, 0)
+            tl.store(depths_out_ptr + base + j, 0)
+
+
+def fill_flex_mask_inputs_from_verify_context(
+    words_out: torch.Tensor,
+    c_per_req_out: torch.Tensor,
+    depths_out: torch.Tensor,
+    tree_ctx: "TreeVerifyContext",
+    num_reqs: int,
+    positions: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> None:
+    """Fill the persistent flex-tree mask pools from the step's tree context.
+
+    ``words_out``/``depths_out`` rows past ``num_reqs`` are zeroed so a
+    captured closure never reads stale data; the rest derive from the
+    context's per-row parents/depths and the anchor positions.
+    """
+    words_out.zero_()
+    depths_out.zero_()
+    if num_reqs == 0:
+        c_per_req_out.zero_()
+        return
+    W = words_out.shape[1]
+    _flex_mask_inputs_from_context_kernel[(num_reqs,)](
+        tree_ctx.row_parent,
+        tree_ctx.row_depth,
+        positions,
+        tree_ctx.tree_width,
+        query_start_loc,
+        c_per_req_out,
+        words_out,
+        depths_out,
+        W,
+    )
+    if c_per_req_out.numel() > num_reqs:
+        c_per_req_out[num_reqs:].zero_()
+
+
+def build_flex_tree_mask(
+    num_reqs: int,
+    C_per_req: torch.Tensor,
+    words: torch.Tensor,
+    B: int,
+    request_lookup: torch.Tensor,
+    window: int | None = None,
+    depths: torch.Tensor | None = None,
+) -> tuple[Callable, BlockSparsityHint]:
+    """Build the tree verify ``logical_mask_mod`` and block-sparsity hint.
+
+    Args:
+        num_reqs: Number of requests in the batch.
+        C_per_req: [num_reqs] int anchor context length (block-slot ``C``) per
+            request (the request's decode ``num_computed_tokens``).
+        words: [num_reqs, B] int64 ancestor-or-self bitmask over arena indices:
+            bit ``j`` of ``words[r, q]`` is set iff node ``j`` is an ancestor
+            or itself of query node ``q`` of request ``r``.
+        B: Node-count ceiling (the width of ``words``). Requests with fewer
+            nodes keep zero padding bits, which never match.
+        request_lookup: [num_tokens] int32 packed query index -> request index
+            (the Flex metadata's ``doc_ids``), used to fetch per-request data.
+        window: The target's sliding window; ``None`` (default) keeps the
+            window-less ancestor-or-self mask (fully-causal target). A window
+            composes the positional ``q_pos - k_pos < window`` term into the
+            mask (positions: context ``k`` at ``k``, anchor at ``C``, node
+            ``j`` at ``C + depths[j]``), so a windowed target's tree rows
+            respect the target's window instead of widening to full context.
+        depths: [num_reqs, B] per-request node depths, required iff ``window``
+            is set.
+
+    Returns:
+        A ``(logical_mask_mod, block_sparsity_hint)`` pair for
+        ``FlexAttentionMetadata``. ``logical_mask_mod`` follows the flex
+        ``(b, h, q_idx, kv_idx) -> bool`` convention where ``b`` is the packed
+        query index (vLLM's ``get_paged_mask_mod`` passes the raw query index,
+        not the batch index) and ``q_idx``/``kv_idx`` are *logical*
+        (block-slot) indices. A key is allowed iff it is context (``< C``), the
+        anchor (``== C``), or a node (``C + 1 + j``) whose bit ``j`` is set in
+        the query node's word -- each additionally subject to the positional
+        window when one is set. A request without a tree this step (a prefill
+        chunk, fresh or continuing after cached context, co-scheduled with a
+        tree decode) falls back to per-request (windowed) causal attention over
+        its context and its own rows. Tree presence is ``words[r, 0] != 0``:
+        node 0's ancestor-or-self word always contains itself. All inputs
+        broadcast elementwise, matching the other flex mask mods
+        (``causal_mask_mod`` et al).
+
+    """
+    assert C_per_req.shape == (num_reqs,)
+    assert words.shape == (num_reqs, B)
+
+    def logical_mask_mod(
+        b: torch.Tensor,
+        h: torch.Tensor,
+        q_idx: torch.Tensor,
+        kv_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        """Elementwise tree mask; ``b`` is the packed query index."""
+        del h
+        r = request_lookup[b]
+        C = C_per_req[r]
+        in_context = kv_idx < C
+        is_anchor = kv_idx == C
+        node = kv_idx - (C + 1)
+        is_node_key = (node >= 0) & (node < B)
+        node_j = torch.clamp(node, 0, TREE_MASK_SPAN - 1)
+        arena = torch.clamp(q_idx - (C + 1), 0, B - 1)
+        is_node_query = (q_idx >= C + 1) & (q_idx < C + 1 + B)
+        bit = ((words[r, arena] >> node_j) & 1) != 0
+        node_allowed = is_node_query & is_node_key & bit
+        # A treeless request (a prefill chunk co-scheduled with a tree decode)
+        # attends causally over its context and its own rows.
+        causal = (words[r, 0] == 0) & (kv_idx <= q_idx)
+        keep = in_context | is_anchor | node_allowed | causal
+        if window is not None:
+            # Positional window term. Positions equal the block slot for
+            # context/anchor/treeless rows and ``C + depth`` for tree nodes:
+            # a pure slot-distance window would misapply itself to the
+            # depth-decoupled node rows (siblings at mirrored depths).
+            assert depths is not None, "a windowed flex tree mask requires depths"
+            is_treeless = words[r, 0] == 0
+            q_pos = torch.where(
+                is_treeless,
+                q_idx,
+                torch.where(is_node_query, C + depths[r, arena], q_idx),
+            )
+            k_arena = torch.clamp(node, 0, B - 1)
+            k_pos = torch.where(
+                is_treeless,
+                kv_idx,
+                torch.where(is_node_key, C + depths[r, k_arena], kv_idx),
+            )
+            keep = keep & ((q_pos - k_pos) < window)
+        return keep
+
+    def hint_fn(
+        q_idx: torch.Tensor,
+        logical_q_idx: torch.Tensor,
+        kv_block_idx: torch.Tensor,
+        block_size: int,
+    ) -> torch.Tensor:
+        """Prune KV blocks holding no key the query could attend.
+
+        A kv block (logical block ``K``, logical keys ``[K*block_size,
+        (K+1)*block_size)``) stays visible for a query iff it carries a context
+        or anchor key, or the query is a node query whose ancestor-or-self word
+        has a bit set among the block's node columns. Exact: a block containing
+        an allowed key is never pruned.
+        """
+        r = request_lookup[q_idx.long()]
+        C = C_per_req[r]
+        block_start = kv_block_idx * block_size
+        context_or_anchor = block_start <= C[:, None]
+        # Treeless requests attend causally; keep every block at or before the
+        # query's block (the causal keys live there), mirroring
+        # logical_mask_mod.
+        treeless = (words[r, 0] == 0)[:, None] & (block_start <= logical_q_idx[:, None])
+        arena = torch.clamp(logical_q_idx - (C + 1), 0, B - 1)
+        is_node_query = (logical_q_idx >= C + 1) & (logical_q_idx < C + 1 + B)
+        word_scalar = words[r, arena]
+        node_lo = torch.clamp(block_start - (C + 1)[:, None], 0, B)
+        node_hi = torch.clamp(block_start + block_size - (C + 1)[:, None], 0, B)
+        # Node columns j in [node_lo, node_hi) of the block; when the whole
+        # span fits use all-ones so the sign bit (the int64 word's last
+        # column) stays covered.
+        span = (node_hi - node_lo).clamp(0, TREE_MASK_SPAN)
+        node_bits = torch.where(
+            span < TREE_MASK_SPAN, (1 << span) - 1, -span.new_full((), 1)
+        )
+        node_bits = node_bits << node_lo
+        node_visible = is_node_query[:, None] & (
+            (word_scalar[:, None] & node_bits) != 0
+        )
+        return context_or_anchor | treeless | node_visible
+
+    # The tree mask is indexed by the packed query row, not the batch index.
+    logical_mask_mod.wants_physical_q = True  # type: ignore[attr-defined]
+    return logical_mask_mod, BlockSparsityHint(hint_fn)
