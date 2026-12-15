@@ -116,6 +116,44 @@ def test_deepseek_rocm_adaptive_indexer_support(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("architecture", "backend_cls"),
+    [
+        ("DeepseekV4ForCausalLM", DeepseekV4IndexerBackend),
+        ("DeepseekV41ForCausalLM", DeepseekV41IndexerBackend),
+    ],
+)
+def test_deepseek_v4_sm12x_adaptive_indexer_support(
+    monkeypatch: pytest.MonkeyPatch,
+    architecture: str,
+    backend_cls: type[DeepseekV4IndexerBackend],
+):
+    """SM12x has no varlen DeepGEMM paged MQA logits, so adaptive verification
+    needs the flattened device-length path, scoped to DeepSeek-V4 like ROCm."""
+    monkeypatch.setattr(indexer.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(indexer.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(indexer.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        indexer.current_platform,
+        "is_device_capability_family",
+        lambda capability, device_id=0: capability == 120,
+    )
+    adaptive_config = _make_indexer_config(architecture=architecture, adaptive=True)
+    fixed_config = _make_indexer_config(architecture=architecture, adaptive=False)
+
+    assert backend_cls.supports_device_cpu_query_lens_mismatch()
+    assert indexer._supports_deepseek_v4_flattened_device_query_lens(adaptive_config)
+    assert indexer._use_flattening(adaptive_config)
+    assert (
+        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
+            adaptive_config, SimpleNamespace()
+        )
+        == AttentionCGSupport.ALWAYS
+    )
+    assert not indexer._use_flattening(fixed_config)
+
+
+@pytest.mark.cpu_test
 def test_deepseek_v41_rocm_fixed_k_path_is_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ):
