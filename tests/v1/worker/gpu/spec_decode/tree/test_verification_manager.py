@@ -71,9 +71,11 @@ def _tree(token: int = 7) -> TreeDraft:
 
 def test_manager_add_request_resets_the_slot():
     """A reused request-state slot must not serve its previous occupant's
-    tree: the flag and the width controller are reset."""
+    tree: the flag, the PP width and the width controller are reset."""
     mgr = _manager()
     mgr.tree_valid[2] = True
+    mgr.tree_pp_widths = np.zeros(mgr.max_num_reqs, dtype=np.int64)
+    mgr.tree_pp_widths[2] = 3
     ctl = SimpleNamespace(added=[])
     mgr.tree_width_ctl = ctl  # type: ignore[assignment]
 
@@ -83,6 +85,7 @@ def test_manager_add_request_resets_the_slot():
     ctl.add_request = add_request  # type: ignore[method-assign]
     mgr.add_request(2)
     assert not mgr.tree_valid[2]
+    assert mgr.tree_pp_widths[2] == 0
     assert ctl.added == [2]
 
 
@@ -215,3 +218,72 @@ def test_deepseek_v4_caches_declare_their_tree_kv_segments():
     indexer = object.__new__(DeepseekV4IndexerCache)
     indexer.head_dim = 132
     assert indexer.tree_kv_segments() == (128, 4)
+
+
+def test_pp_relay_compacts_the_same_accepted_path():
+    """Last stage vs earlier stage: the relayed accepted arenas, anchors and
+    emitted counts drive the earlier stage's compaction, and the next trees
+    and widths the last stage drafted are stored for its next load."""
+    from tests.v1.worker.gpu.spec_decode.tree.helpers import FakeBlockTables
+
+    num_reqs = 2
+    idx_mapping = torch.tensor([0, 1], dtype=torch.int32, device=DEVICE)
+    idx_mapping_np = np.array([0, 1], dtype=np.int64)
+    anchors = torch.tensor([10, 20], dtype=torch.int32, device=DEVICE)
+    arenas = torch.tensor([[0, 2, 4], [1, -1, -1]], dtype=torch.int64, device=DEVICE)
+    num_sampled = torch.tensor([3, 1], dtype=torch.int32, device=DEVICE)
+    tree_batch = SimpleNamespace(widths_np=np.array([2, 1]))
+
+    def manager():
+        mgr = _manager(max_num_reqs=4)
+        mgr.req_states = SimpleNamespace(
+            num_computed_tokens=SimpleNamespace(gpu=anchors)
+        )
+        mgr.block_tables = FakeBlockTables(
+            [torch.zeros(num_reqs, 2, dtype=torch.long, device=DEVICE)]
+        )
+        mgr._kv_cache_views_by_name = {"layer.0": object()}
+        calls = []
+        mgr.tree_compaction = SimpleNamespace(
+            compact=lambda *args, **kwargs: calls.append((args, kwargs))
+        )
+        return mgr, calls
+
+    last, last_calls = manager()
+    last.tree_verifier = SimpleNamespace(
+        num_sampled=num_sampled, accepted_arenas=arenas
+    )
+    last.compact_tree_accepted_kv(
+        SimpleNamespace(
+            num_reqs=num_reqs,
+            num_reqs_after_padding=num_reqs,
+            idx_mapping=idx_mapping,
+            tree_batch=tree_batch,
+        )
+    )
+
+    early, early_calls = manager()
+    early.tree_pp_widths = np.zeros(4, dtype=np.int64)
+    trees = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64, device=DEVICE)
+    early.accept_relayed(
+        np.array([2, 1]),
+        np.array([True, True]),
+        idx_mapping,
+        idx_mapping_np,
+        num_sampled,
+        trees,
+        arenas,
+        tree_batch,
+        anchors,
+    )
+
+    assert len(last_calls) == 1 and len(early_calls) == 1
+    last_args, _ = last_calls[0]
+    early_args, _ = early_calls[0]
+    assert torch.equal(last_args[0], early_args[0])
+    assert torch.equal(last_args[1], early_args[1])
+    assert torch.equal(last_args[2], early_args[2])
+
+    assert early.tree_valid[:num_reqs].tolist() == [True, True]
+    assert torch.equal(early.tree_store[:num_reqs], trees)
+    assert early.tree_pp_widths[:num_reqs].tolist() == [2, 1]
