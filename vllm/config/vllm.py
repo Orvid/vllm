@@ -709,6 +709,18 @@ class VllmConfig:
         return speculative_config.speculator_config.num_scheduled_spec_tokens
 
     @property
+    def num_spec_state_slots_per_req(self) -> int:
+        """Extra recurrent/conv state rows a speculative step needs per
+        request.
+
+        ReplaySSM verifies the whole window off one checkpoint, so it never
+        writes the baseline's per-draft-token state slots.
+        """
+        if self.cache_config.use_replayssm:
+            return 0
+        return self.num_speculative_tokens
+
+    @property
     def num_lookahead_tokens(self) -> int:
         """KV slots to reserve past the tokens the target model is scheduled for.
 
@@ -778,7 +790,7 @@ class VllmConfig:
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
         """
-        return 1 + self.num_speculative_tokens
+        return 1 + self.num_scheduled_spec_tokens
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:
         """Map each uniform decode query length of a target-shaped runner, whose
