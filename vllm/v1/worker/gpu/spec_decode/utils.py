@@ -61,6 +61,21 @@ class DraftTokensHandler:
         # Requests whose drafts the scheduler will fetch for the latest step's
         # structured-output grammar bitmask; None means all requests.
         self._spec_decode_req_ids: Iterable[str] | None = None
+        # Batched worker->scheduler tree carry. ``self._tree_packed_np`` holds
+        # one step's whole tree batch (packed ``[R, 4 * W + 1]`` int64 rows:
+        # tokens | depths | parents | words | num_nodes) staged by one async
+        # host copy on ``self.copy_stream``; the per-request parent lists are
+        # materialized from it in ``get_draft_tokens`` after
+        # ``self._tree_event``. The pinned buffer grows to the largest batch.
+        self._tree_packed_np: np.ndarray | None = None
+        self._tree_pinned: torch.Tensor | None = None
+        self._tree_event = torch.Event(blocking=True)
+        self._tree_req_ids: list[str] = []
+        # True while a stashed tree batch is awaiting ``get_draft_tokens``. The
+        # pinned buffers are single-buffered, so re-stashing before the previous
+        # batch was taken would silently serve step N+1's trees for step N; the
+        # flag makes that abuse fail closed.
+        self._tree_pending = False
 
     def begin_step(self, scheduler_output: SchedulerOutput) -> None:
         # get_draft_tokens is only called for the most recently executed
@@ -72,8 +87,31 @@ class DraftTokensHandler:
         )
 
     def set_draft_tokens(
-        self, input_batch: InputBatch, draft_tokens: torch.Tensor
+        self,
+        input_batch: InputBatch,
+        draft_tokens: torch.Tensor,
+        tree_packed: torch.Tensor | None = None,
     ) -> None:
+        if tree_packed is not None:
+            if self._tree_pending:
+                # A serving step staging a second stash before the prior one
+                # was taken would silently serve step N+1's trees for step N
+                # (wrong tree => wrong mask/verify).
+                raise RuntimeError(
+                    "tree stash from the previous step was never "
+                    "taken before the next step stashed its trees: the "
+                    "scheduler would receive step N+1's trees for step N "
+                    "(wrong tree => wrong mask/verify). "
+                    "take_draft_token_ids() must consume each stashed "
+                    "batch before the next execute_model() stages another "
+                    "one."
+                )
+            self._stash_tree_packed(tree_packed, input_batch.req_ids)
+        else:
+            # No host tree payload this step.
+            self._tree_pending = False
+            self._tree_packed_np = None
+            self._tree_req_ids = []
         if not input_batch.has_structured_output_reqs:
             # No draft token validation needs to be performed by
             # the scheduler for this batch. Record draft token widths only.
@@ -103,6 +141,69 @@ class DraftTokensHandler:
     def discard(self, req_id: str) -> None:
         self._draft_tokens_by_req.pop(req_id, None)
 
+    def _stash_tree_packed(self, packed: torch.Tensor, req_ids: Iterable[str]) -> None:
+        """Async-copy the packed tree batch's parent columns to the host.
+
+        One pinned D2H on the side stream carries every request's parents; the
+        event sync happens on the scheduler side inside ``get_draft_tokens``.
+        Only the parents column is copied: the scheduler reads nothing else
+        (the drafted tokens ride the draft-token copy).
+
+        Args:
+            packed: ``[num_reqs, 4 * W + 1]`` int64 rows in batch order
+                (tokens | depths | parents | words | num_nodes).
+            req_ids: Batch request ids, parallel to ``packed``'s rows.
+
+        """
+        R, cols = packed.shape
+        req_ids = list(req_ids)
+        if len(req_ids) != R:
+            raise ValueError(
+                f"tree rows ({R}) do not match req_ids ({len(req_ids)}); "
+                "batched trees must be parallel to the batch requests."
+            )
+        W = (cols - 1) // 4
+        pinned = self._tree_pinned
+        if pinned is None or pinned.shape[0] < R or pinned.shape[1] != W:
+            self._tree_pinned = pinned = torch.empty(
+                (R, W), dtype=torch.int64, device="cpu", pin_memory=True
+            )
+        current_stream = torch.accelerator.current_stream(self.device)
+        self.copy_stream.wait_stream(current_stream)
+        with stream(self.copy_stream, current_stream):
+            pinned[:R].copy_(packed[:, 2 * W : 3 * W], non_blocking=True)
+            packed.record_stream(self.copy_stream)
+            self._tree_event.record()
+        self._tree_packed_np = pinned[:R].numpy()
+        self._tree_req_ids = req_ids
+        self._tree_pending = True
+
+    def _materialize_parents(self, out_req_ids: list[str]) -> list[list[int]] | None:
+        """Host-list the stashed tree batch's parent lists, completing the
+        async D2H and aligning them with ``out_req_ids``.
+
+        Consumes (clears) the pending stash so a second take for the same
+        step returns nothing and a later step cannot collide with it.
+        """
+        if not self._tree_pending:
+            return None
+        self._tree_event.synchronize()
+        packed = self._tree_packed_np
+        assert packed is not None, "a pending tree stash must have staged rows"
+        by_req = dict(zip(self._tree_req_ids, packed.tolist()))
+        missing = [req_id for req_id in out_req_ids if req_id not in by_req]
+        if missing:
+            raise RuntimeError(
+                "tree parents were requested for requests that were not in "
+                f"the stashed batch: {missing}; a tree request without its "
+                "parents would silently verify a chain."
+            )
+        out = [by_req[req_id] for req_id in out_req_ids]
+        self._tree_pending = False
+        self._tree_packed_np = None
+        self._tree_req_ids = []
+        return out
+
     def get_draft_tokens(self) -> DraftTokenIds | None:
         """Return the latest drafts needed for the current step's grammar bitmask.
         Requests without retained drafts are omitted.
@@ -113,6 +214,12 @@ class DraftTokensHandler:
             out_req_ids = list(drafts_by_req)
         else:
             out_req_ids = [req_id for req_id in req_ids if req_id in drafts_by_req]
+        if self._tree_pending:
+            # The stashed tree batch is this step's; drafts retained from an
+            # earlier step have no parents in it, so the scheduler must not
+            # treat them as tree drafts.
+            stashed = set(self._tree_req_ids)
+            out_req_ids = [req_id for req_id in out_req_ids if req_id in stashed]
         draft_token_ids: list[list[int]] = []
         for req_id in out_req_ids:
             drafts = drafts_by_req[req_id]
@@ -125,7 +232,11 @@ class DraftTokensHandler:
                 # Convert numpy view to list.
                 draft_token_ids.append(ids.tolist())
 
-        return DraftTokenIds(out_req_ids, draft_token_ids)
+        return DraftTokenIds(
+            out_req_ids,
+            draft_token_ids,
+            draft_parents=self._materialize_parents(out_req_ids),
+        )
 
 
 def get_parallel_drafting_token_id(hf_config) -> int:

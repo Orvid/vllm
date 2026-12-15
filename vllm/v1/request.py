@@ -193,6 +193,10 @@ class Request:
         self.last_sched_seq = 0
 
         self.spec_token_ids: list[int] = []
+        # Parent arena per drafted token (see ``DraftTokenIds.draft_parents``);
+        # carried worker -> scheduler as python lists, consumed by the grammar
+        # steer / tree trim at schedule time. None for non-tree methods.
+        self.draft_parents: list[int] | None = None
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
 
