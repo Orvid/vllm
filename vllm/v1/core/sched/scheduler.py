@@ -2456,6 +2456,7 @@ class Scheduler(SchedulerInterface):
         # to avoid expensive operations inside the loop.
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
+        empty_output_reqs: list[Request] = []
         # Stopped resumable requests to re-enqueue, in output order.
         continuing_reqs: list[Request] = []
         # The worker's output order follows its batch, not num_scheduled_tokens.
@@ -2498,6 +2499,19 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
             )
+            if (
+                scheduled_spec_token_ids
+                and not generated_token_ids
+                and not output_is_stale
+                and self.num_sampled_tokens_per_step > 0
+            ):
+                # A decode row with drafts should sample a token. If it does
+                # not (a request error, or a runner that aborts it), preempt
+                # and re-add the request from its token list below, so the
+                # scheduler and the worker cannot drift apart. The recompute is
+                # cheap with prefix caching.
+                empty_output_reqs.append(request)
+                continue
             if (not output_is_stale and request.num_output_placeholder_steps > 0) and (
                 generated_token_ids or scheduled_spec_token_ids
             ):
@@ -2713,6 +2727,15 @@ class Scheduler(SchedulerInterface):
                 # Invariant: EngineCore returns no partial prefill outputs.
                 assert not prompt_logprobs_tensors
                 assert prompt_token_id_logprobs is None
+
+        # A step with drafts that returned no token is preempted and re-added
+        # from its token list, resynchronizing the scheduler and the worker.
+        if empty_output_reqs:
+            now = time.monotonic()
+            self.running = remove_all(self.running, set(empty_output_reqs))
+            for request in empty_output_reqs:
+                if request.status == RequestStatus.RUNNING:
+                    self._preempt_request(request, now, drop_stale_output=True)
 
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.

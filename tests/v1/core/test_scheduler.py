@@ -9952,3 +9952,47 @@ def test_ec_eviction_published_when_no_tokens_are_scheduled():
     assert [call.args[0].events for call in publisher.publish.call_args_list] == [
         [ECRemoved(mm_hashes=["cached"], medium="GPU")]
     ]
+
+
+def test_empty_spec_step_preempts_and_resumes():
+    """A decode row with drafts should sample a token. If it returns none (a
+    request error, or a runner that aborts it), preempting and re-adding from
+    the token list keeps the scheduler and the worker aligned. Upstream's
+    empty-output stats test still passes."""
+    scheduler = create_scheduler(num_speculative_tokens=3, async_scheduling=True)
+    (req,) = create_requests(
+        num_requests=1, num_tokens=8, max_tokens=100, req_ids=["r"]
+    )
+    scheduler.add_request(req)
+
+    # Finish the prefill so the request is a running decode.
+    scheduler.update_from_output(scheduler.schedule(), make_output(scheduler))
+    req.spec_token_ids = [101, 102, 103]
+    output = scheduler.schedule()
+    assert output.scheduled_spec_decode_tokens[req.request_id] == [101, 102, 103]
+
+    tokens_before = req.num_tokens
+    computed_before = req.num_computed_tokens
+    placeholders_before = req.num_output_placeholders
+    assert computed_before == tokens_before + 3
+    assert placeholders_before == 4  # the sampled token + 3 drafts
+
+    empty = ModelRunnerOutput(
+        req_ids=[req.request_id],
+        sampled_token_ids=[[]],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[],
+    )
+    scheduler.update_from_output(output, empty)
+
+    assert req.status == RequestStatus.PREEMPTED
+    assert req.num_computed_tokens == 0
+    assert req.spec_token_ids == []
+    assert req.drop_stale_output
+    assert req not in scheduler.running
+
+    # Resume cleanly: the request re-prefills from its token list.
+    nxt = scheduler.schedule()
+    assert nxt.num_scheduled_tokens[req.request_id] == req.num_tokens
+    assert req.status == RequestStatus.RUNNING

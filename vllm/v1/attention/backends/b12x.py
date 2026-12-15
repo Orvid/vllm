@@ -437,8 +437,6 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
         # get_preferred_block_size() after the model is constructed. Unsupported
         # user-specified sizes are rejected at backend selection, and the runtime
         # page size comes from the cache tensors (_kv_page_size).
-        if spec_config is not None and spec_config.use_tree() and self.window_left >= 0:
-            check_tree_attention_layer((self.window_left, 0), None, windowed=False)
 
         self.device = torch.device("cuda", torch.accelerator.current_device_index())
         self.dtype = model_config.dtype
@@ -1012,6 +1010,12 @@ class B12xPagedAttentionImpl(AttentionImpl[B12xPagedMetadata]):
             int(num_reqs),
             extend_q_capacity,
         ]
+
+    def check_tree_verify(self) -> None:
+        """Fail closed if this target layer cannot verify speculative
+        trees (called for target layers only)."""
+        if self.window_left >= 0:
+            check_tree_attention_layer((self.window_left, 0), None, windowed=False)
 
     def forward(
         self,
