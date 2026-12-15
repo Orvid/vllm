@@ -27,7 +27,7 @@ across TP ranks: each rank runs the Markov loop only for the requests it owns
 (the same owners as verification), see `_sample_sequential_sharded`.
 """
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -46,8 +46,31 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.gpu.spec_decode.proposal import DraftProposal
 
 logger = init_logger(__name__)
+
+
+class DSparkProposal(DraftProposal):
+    """DSpark's draft positions: the backbone's hidden rows and the batch's
+    request count."""
+
+    def __init__(
+        self,
+        head_hidden: torch.Tensor,
+        num_reqs: int,
+    ):
+        super().__init__(None)
+        self._head_hidden = head_hidden
+        self._num_reqs = num_reqs
+
+    @property
+    def head_hidden(self) -> torch.Tensor:
+        return self._head_hidden
+
+    @property
+    def num_reqs(self) -> int:
+        return self._num_reqs
 
 
 class DSparkSpeculator(DFlashSpeculator):
@@ -495,6 +518,28 @@ class DSparkSpeculator(DFlashSpeculator):
     ) -> None:
         # Full draft step (captured under CUDA graph): parallel backbone forward
         # then sequential Markov sampling over its hidden state outputs.
+        self._draft_sample(
+            self._draft_forward(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
+        )
+
+    def _draft_forward(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> DSparkProposal:
+        """The parallel backbone pass; returns the hidden state the
+        sequential tail samples from."""
         head_hidden = self._run_model(
             num_tokens_padded,
             attn_metadata,
@@ -502,7 +547,13 @@ class DSparkSpeculator(DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
+        return DSparkProposal(head_hidden, num_reqs)
+
+    def _draft_sample(self, proposal: DraftProposal) -> None:
+        """The sequential Markov tail over the proposal's backbone hidden
+        state."""
+        proposal = cast(DSparkProposal, proposal)
         if self._sharded_sequential_comm is not None:
-            self._sample_sequential_sharded(num_reqs, head_hidden)
+            self._sample_sequential_sharded(proposal.num_reqs, proposal.head_hidden)
         else:
-            self._sample_sequential(num_reqs, head_hidden)
+            self._sample_sequential(proposal.num_reqs, proposal.head_hidden)

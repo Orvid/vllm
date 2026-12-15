@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -13,6 +13,10 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
+)
+from vllm.v1.worker.gpu.spec_decode.proposal import (
+    CandidateHeadProposal,
+    DraftProposal,
 )
 
 
@@ -220,6 +224,28 @@ class DFlash2Speculator(DFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
+        proposal = self._draft_forward(
+            num_reqs,
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
+        self._draft_sample(proposal)
+
+    def _draft_forward(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> CandidateHeadProposal:
+        """The candidate head's candidates and their transition scores. The
+        chain walk consumes the very same tensors, so nothing is recomputed
+        and no laziness is needed."""
         model_output = self._run_model(
             num_tokens_padded,
             attn_metadata,
@@ -228,8 +254,17 @@ class DFlash2Speculator(DFlashSpeculator):
             cudagraph_runtime_mode,
         )
         candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
+        return CandidateHeadProposal(candidate_ids, scores)
+
+    def _draft_sample(self, proposal: DraftProposal) -> None:
+        """The candidate walk tail over the proposal's head."""
+        proposal = cast(CandidateHeadProposal, proposal)
+        ids = proposal.ids
+        scores = proposal.scores
+        num_reqs = ids.shape[0]
+        num_sample = num_reqs * self.num_speculative_steps
         self.candidate_sampler.sample(
-            candidate_ids,
+            ids,
             scores,
             num_reqs,
             self.sample_pos,
@@ -241,7 +276,6 @@ class DFlash2Speculator(DFlashSpeculator):
             self.use_fp64_gumbel,
         )
         if self.enable_adaptive_verification:
-            num_sample = num_reqs * self.num_speculative_steps
             self._maybe_predict_acceptance(
                 self.candidate_sampler.scores[:num_reqs].flatten(0, 1),
                 self.sample_idx_mapping[:num_sample],
