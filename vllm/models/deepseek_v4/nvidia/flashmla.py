@@ -189,12 +189,21 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             if self.compress_ratio == 4:
                 # C4A: local indices differ per layer (filled by Indexer).
                 assert self.topk_indices_buffer is not None
+                assert swa_metadata.token_to_req_indices is not None
                 global_indices, topk_lens = compute_global_topk_indices_and_lens(
                     self.topk_indices_buffer[:num_decode_tokens],
                     swa_metadata.token_to_req_indices,
                     attn_metadata.block_table[:num_decodes],
                     block_size,
                     is_valid,
+                )
+                attn_metadata.remap_tree_decode_indices(
+                    global_indices,
+                    self.topk_indices_buffer[:num_decode_tokens],
+                    num_decode_tokens,
+                    swa_metadata.token_to_req_indices,
+                    block_size,
+                    self.compress_ratio,
                 )
                 topk_indices = global_indices.view(num_decode_tokens, 1, -1)
             else:

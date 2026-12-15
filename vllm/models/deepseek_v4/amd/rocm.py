@@ -721,6 +721,11 @@ class DeepseekV4ROCMAiterSparseSWAMetadata(DeepseekSparseSWAMetadata):
 
 
 class DeepseekV4ROCMAiterMLASparseMetadataBuilder(DeepseekV4SparseMLAMetadataBuilder):
+    # The ROCm decode path converts local top-k indices to global without the
+    # tree row remap (remap_tree_decode_indices); in-tree compressed entries
+    # would read stale linear slots, so tree verification fails closed here.
+    supports_tree_verify: ClassVar[bool] = False
+
     @classmethod
     def get_cudagraph_support(
         cls,
